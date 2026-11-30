@@ -462,6 +462,43 @@ std::array<std::vector<std::string>, kActionCount> g_row_choices;   // what each
 std::vector<std::pair<std::string, std::string>> g_row_names;       // our rows: label (its English), key
 std::vector<std::string> g_row_descs;                                // ... and each one's description (its English)
 
+// ---- Keyboard & Mouse: Enter on a key's row, then the key (platform 2.9.1, API 11) ------------------
+// The page is the platform's Mods page as filter_mods_page leaves it. Two page texts of ours go into it:
+// each key row's value shows FH2Mod_Text_FH2Mouse_Key_<action>, the action's keys as the ini has them, so
+// a key the row's choices don't offer shows too; and the line under the list, which said what the * of a
+// row that needs a restart means (none of ours does), says how to change a key, or which key it waits for.
+// The keys are read in keyboard_frame (rebind_frame), and the game is given none while it waits.
+bool g_rebind_ok = false;                    // the page texts are in
+std::atomic<void*> g_kbm_obj{nullptr};       // the page object that read the line last
+std::atomic<int> g_capture{-1};              // the action whose key is awaited, or -1
+constexpr char kPromptText[] = "FH2Mouse_KeyPrompt";
+
+std::string key_text_name(int i) { return std::string("FH2Mouse_Key_") + kActions[i].name; }
+
+void copy_text(char* out, std::size_t size, const std::string& t) {
+    if (!out || !size) return;
+    const std::size_t n = std::min(t.size(), size - 1);
+    std::memcpy(out, t.data(), n);
+    out[n] = 0;
+}
+
+void key_text_get(void* user, void*, char* out, std::size_t size) {
+    const int i = static_cast<int>(reinterpret_cast<intptr_t>(user));
+    copy_text(out, size, i >= 0 && i < kActionCount && !g_action_text[i].empty() ? g_action_text[i] : std::string("None"));
+}
+
+void prompt_get(void*, void* page, char* out, std::size_t size) {
+    g_kbm_obj   = page;
+    const int c = g_capture.load();
+    copy_text(out, size, c >= 0 && c < kActionCount ? fh2_fill(lang::tr("Press the key for {action}. Esc cancels."), {{"action", lang::tr(kActions[c].label)}})
+                                                    : std::string(lang::tr("To change a key, press Enter on its row, then the key.")));
+}
+
+// The action's keys changed: its row shows them again.
+void key_text_changed(int i) {
+    if (g_rebind_ok) g_api->page_text_changed(g_mod, key_text_name(i).c_str(), nullptr);
+}
+
 // Text for the pages' XAML (as the platform escapes our labels).
 std::string xml_escape(const std::string& s) {
     std::string o;
@@ -538,6 +575,7 @@ void apply_preset(int p) {
     for (int i = 0; i < kActionCount; ++i) {
         if (!_stricmp(preset_keys(p, i), g_action_text[i].c_str())) continue;
         set_action_keys(i, preset_keys(p, i));
+        key_text_changed(i);
         WritePrivateProfileStringW(L"Keyboard", widen(kActions[i].name).c_str(), widen(g_action_text[i]).c_str(), g_ini.c_str());
         const int v = row_value(i);
         if (v < 0) continue;   // no row (Nitro, Horn without their mods)
@@ -584,6 +622,7 @@ void keyboard_row_changed(void*, const char* key, int value) {
         set_action_keys(i, g_row_choices[i][value]);
         WritePrivateProfileStringW(L"Keyboard", widen(kActions[i].name).c_str(), widen(g_action_text[i]).c_str(),
                                    g_ini.c_str());
+        key_text_changed(i);
         if (const int p = matching_preset(g_preset); p != g_preset) {   // Custom now, or another preset
             g_preset = p;
             g_api->set_setting(g_mod, "Preset", p);
@@ -936,6 +975,17 @@ void add_keyboard_rows() {
         add_row(s);
     }
     set_up_controller_rows();
+}
+
+// The page texts for "Enter on a key's row" (API 11): without them, the page is as it was.
+void add_rebind_texts() {
+    if (!g_kbm_rows || g_api->api_version < 11 || g_api->size < offsetof(FH2ModApi, page_text_changed) + sizeof(void*) ||
+        !g_api->add_page_text || !g_api->page_text_changed)
+        return;
+    bool ok = g_api->add_page_text(g_mod, kPromptText, prompt_get, nullptr) != 0;
+    for (int i = 0; ok && i < kActionCount; ++i)
+        ok = g_api->add_page_text(g_mod, key_text_name(i).c_str(), key_text_get, reinterpret_cast<void*>(static_cast<intptr_t>(i))) != 0;
+    g_rebind_ok = ok;
 }
 
 void load_settings() {
@@ -4861,12 +4911,192 @@ void show_pairing(void* manager, uint8_t show, uint8_t flag) {
     o_show_pairing(manager, show, flag);
 }
 
+// The action whose row on the Keyboard & Mouse page has the focus, or -1: the focus's list item, by its
+// place in the list (the page's rows as filter_mods_page left them).
+bool readable_range(const void* p, std::size_t n);
+
+// A TileMenuDataItem's Heading: a SimpleProperty (getter at +0x28, (Ptr* out, property, object)), one of two named
+// "Heading" (0x34FA400, 0x3685010), each checked first: its name, and its vtable is SimpleProperty's.
+constexpr uintptr_t RVA_HEADING_PROPS[]   = {0x34FA400, 0x3685010};
+constexpr uintptr_t RVA_HEADING_NAME      = 0x1F113E0;   // "Heading"
+constexpr uintptr_t RVA_SIMPLE_PROPERTY_VT = 0x2C6F1E8;  // .?AVSimpleProperty@AVUI@@
+using SimpleGetFn = void (*)(uint8_t** out, void* property, void* obj);
+
+uint8_t* simple_get_guarded(SimpleGetFn get, void* prop, void* obj) {
+    uint8_t* out = nullptr;
+    __try {
+        get(&out, prop, obj);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+    return out;
+}
+
+std::wstring data_item_heading(uint8_t* item) {
+    static int which = -1;   // the property that gave a text once
+    for (int k = 0; k < 2; ++k) {
+        if (which >= 0 && k != which) continue;
+        uint8_t* prop = g_base + RVA_HEADING_PROPS[k];
+        if (at<uint8_t*>(prop, 0) != g_base + RVA_SIMPLE_PROPERTY_VT || at<uint8_t*>(prop, 0x40) != g_base + RVA_HEADING_NAME) continue;
+        auto get = at<SimpleGetFn>(prop, 0x28);
+        if (!get) continue;
+        uint8_t* out = simple_get_guarded(get, prop, item);
+        if (!out) continue;
+        std::wstring text;
+        if (!std::strcmp(rtti_name(out), ".?AVString@AVUI@@")) {
+            const wchar_t* w = at<const wchar_t*>(out, 0x28);
+            const int n      = at<int>(out, 0x30);
+            if (w && n > 0 && n < 256 && readable_range(w, 2 * static_cast<std::size_t>(n))) text.assign(w, n);
+        }
+        release(out);
+        if (!text.empty()) {
+            which = k;
+            return text;
+        }
+    }
+    return {};
+}
+
+std::wstring utf8_to_wide(const std::string& s) {
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(n > 0 ? n : 0, L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+// The page, and the focused row's data item (its Tag), if the focus is on a row of the Keyboard & Mouse page.
+uint8_t* focused_row_item_guarded() {
+    __try {
+        uint8_t* f    = focused_object();
+        uint8_t* item = f ? dp_object(f, RVA_TAG_DP) : nullptr;
+        void* page    = g_kbm_obj.load();
+        if (!item || !page || std::strcmp(rtti_name(item), ".?AVTileMenuDataItem@@")) return nullptr;
+        for (int d = 0; f && d < 60; ++d, f = at<uint8_t*>(f, VISUAL_PARENT)) {
+            if (!is(type_of(f), TYPE_VISUAL)) break;
+            if (f == page) return item;
+        }
+        return nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+// The action whose row on the Keyboard & Mouse page has the focus, or -1: by the row's label (the list makes
+// items only for the rows near the screen, so their places don't say which row they are).
+int focused_key_row() {
+    uint8_t* item = focused_row_item_guarded();
+    if (!item) return -1;
+    const std::wstring heading = data_item_heading(item);
+    if (heading.empty()) return -1;
+    for (const auto& [en, key] : g_row_names) {
+        if (key.compare(0, 4, "Key_") || utf8_to_wide(lang::tr(en.c_str())) != heading) continue;
+        for (int a = 0; a < kActionCount; ++a)
+            if (key == std::string("Key_") + kActions[a].name) return a;
+    }
+    return -1;
+}
+
+// A key that's down now, for a row (not the mouse's buttons, nor Shift, Ctrl or Alt without their side,
+// nor the Windows keys), or 0.
+int key_down_now() {
+    for (int vk = 0x08; vk <= 0xFE; ++vk) {
+        if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN || vk == VK_APPS) continue;
+        if (GetAsyncKeyState(vk) & 0x8000) return vk;
+    }
+    return 0;
+}
+bool any_key_down() {
+    for (int vk = 0x08; vk <= 0xFE; ++vk)
+        if (GetAsyncKeyState(vk) & 0x8000) return true;
+    return false;
+}
+
+void set_capture(int action) {
+    g_capture = action;
+    g_api->page_text_changed(g_mod, kPromptText, nullptr);
+}
+
+// The key the row waited for: the action's only key now, as a row change or a preset would set it.
+void refresh_row(const char* key);
+void flush_refresh(void* obj);
+void take_key(int i, int vk) {
+    const std::string name = key_name(vk);
+    set_action_keys(i, name);
+    WritePrivateProfileStringW(L"Keyboard", widen(kActions[i].name).c_str(), widen(g_action_text[i]).c_str(), g_ini.c_str());
+    g_icons_stale = true;
+    const std::string key = std::string("Key_") + kActions[i].name;
+    if (const int v = row_value(i); v >= 0) g_api->set_setting(g_mod, key.c_str(), v);   // Left / Right go on from there
+    key_text_changed(i);
+    if (const int p = matching_preset(g_preset); p != g_preset) {   // Custom now, or another preset
+        g_preset = p;
+        g_api->set_setting(g_mod, "Preset", p);
+        refresh_row("Preset");
+        flush_refresh(g_kbm_obj.load());   // the page shows it now
+    }
+    logf("Keyboard & Mouse: %s set to %s", kActions[i].name, name.c_str());
+}
+
+// Enter (the Accept key) on a key's row: the next key pressed is its key; Esc cancels. True while it's
+// waiting, or the keys involved are still down: then the game is given no keys.
+bool rebind_frame(bool front, bool menu) {
+    enum { kIdle, kRelease, kWait, kDrain };
+    static int state      = kIdle;
+    static bool accept_was = false;
+    static int accept      = -2;
+    if (accept == -2) {
+        accept = -1;
+        for (int i = 0; i < kActionCount; ++i)
+            if (!std::strcmp(kActions[i].name, "Accept")) accept = i;
+    }
+    if (!g_rebind_ok || accept < 0) return false;
+    bool accept_now = false;
+    if (front)
+        for (int vk : g_action_keys[accept]) accept_now = accept_now || (vk && (GetAsyncKeyState(vk) & 0x8000));
+    const bool accept_pressed = accept_now && !accept_was;
+    accept_was                = accept_now;
+    if (state != kIdle && (!front || !menu)) {   // the game went to the back, or the page went: given up
+        if (g_capture.load() >= 0) set_capture(-1);
+        state = kIdle;
+        return false;
+    }
+    switch (state) {
+        case kIdle: {
+            if (!accept_pressed || !menu) return false;
+            const int row = focused_key_row();
+            if (row < 0) return false;
+            set_capture(row);
+            state = kRelease;
+            return true;
+        }
+        case kRelease:   // Enter (and anything else) let go first
+            if (!any_key_down()) state = kWait;
+            return true;
+        case kWait: {
+            const int vk = key_down_now();
+            if (!vk) return true;
+            const int row = g_capture.load();
+            if (vk != VK_ESCAPE && row >= 0) take_key(row, vk);
+            set_capture(-1);
+            state = kDrain;
+            return true;
+        }
+        default:   // the key let go before the game has the keys again
+            if (any_key_down()) return true;
+            state = kIdle;
+            return false;
+    }
+}
+
 void keyboard_frame() {
     const bool menu = in_menu();
     g_in_menu       = menu;   // free look needs it too
     if (!g_keyboard) return;
     HWND h           = g_hwnd.load();
     const bool front = h && GetForegroundWindow() == h;
+    if (rebind_frame(front, menu)) {   // a row waits for its key: the game gets none meanwhile
+        for (int i = 0; i < kActionCount; ++i) g_held[i] = false;
+        return;
+    }
     static float repeat[kActionCount] = {};   // seconds to the next repeat
     static bool down[kActionCount]    = {};   // its key is down, wherever we are
     const bool flying                 = drone_flying();
@@ -5431,6 +5661,15 @@ void notify_guarded(void* obj, void* desc) {
     }
 }
 
+// The rows refresh_row asked for, told to the page `obj` now (when no row's setter is running: a key from the
+// keyboard, see "Enter on a key's row").
+void flush_refresh(void* obj) {
+    std::vector<uint8_t*> now;
+    now.swap(g_refresh);
+    if (obj)
+        for (uint8_t* d : now) notify_guarded(obj, d);
+}
+
 void row_set(void* desc, void* obj, void* value) {
     o_row_set(desc, obj, value);
     std::vector<uint8_t*> now;
@@ -5488,6 +5727,35 @@ void find_descriptors() {
              static_cast<int>(g_open_props.size()));
 }
 
+// The page's key rows show their keys as the ini has them, and the line under the list is ours.
+void rebind_page(std::string& page, const std::vector<std::pair<std::string, int>>& key_styles) {
+    int bound = 0;
+    for (const auto& [style, action] : key_styles) {
+        const std::size_t a = page.find("<Style x:Key=\"" + style + "\""), b = a == std::string::npos ? a : page.find("</Style>", a);
+        if (b == std::string::npos) continue;
+        std::string el = page.substr(a, b - a);
+        // every choice's text (the one shown follows the row's value) is the action's keys
+        const std::string choice = "<local:FZTextBlock x:Name=\"FH2Mod_Choice_", text = "{Binding FH2Mod_Text_" + key_text_name(action) + "}";
+        for (std::size_t c = el.find(choice); c != std::string::npos; c = el.find(choice, c + 1)) {
+            const std::size_t t = el.find(" Text=\"", c), te = t == std::string::npos ? t : el.find('"', t + 7);
+            if (te == std::string::npos || te > el.find("/>", c)) break;
+            el.replace(t + 7, te - t - 7, text);
+        }
+        page.replace(a, b - a, el);
+        ++bound;
+    }
+    // the line under the list
+    const std::size_t panel = page.find("Style=\"{StaticResource A_Style_FZMaterial_Panel_Background}\" Margin=\"0,6,0,0\"");
+    const std::size_t t     = panel == std::string::npos ? panel : page.find("<local:FZTextBlock Text=\"", panel);
+    const std::size_t te    = t == std::string::npos ? t : page.find('"', t + 25);
+    if (te != std::string::npos) page.replace(t + 25, te - t - 25, std::string("{Binding FH2Mod_Text_") + kPromptText + "}");
+    static bool told = false;
+    if (!told) {
+        told = true;
+        logf("Keyboard & Mouse: Enter on a key's row takes the next key (%d key rows%s)", bound, te == std::string::npos ? ", no line for it" : "");
+    }
+}
+
 // A row's label as a page has it, without the " *" the platform puts after one that needs a restart.
 std::string row_heading(std::string h) {
     if (h.size() >= 2 && !h.compare(h.size() - 2, 2, " *")) h.resize(h.size() - 2);
@@ -5533,6 +5801,7 @@ bool filter_mods_page(std::string& page) {
     if (mine.empty() || le == std::string::npos) return false;
     std::string kept;
     std::vector<std::pair<std::string, std::string>> props;   // our rows' keys and properties
+    std::vector<std::pair<std::string, int>> key_styles;      // a key row's style, and its action
     int rows = 0;
     bool in_ours = false;
     std::size_t p = l + 1;
@@ -5553,6 +5822,19 @@ bool filter_mods_page(std::string& page) {
         const std::size_t n = t + tag.size(), q = line.find('}', n);
         if (q == std::string::npos) return false;
         if (!in_ours || std::find(mine.begin(), mine.end(), line.substr(n, q - n)) == mine.end()) continue;
+        // which action's row it is (-1: not a key's), and its style, for its value (see "Enter on a key's row")
+        {
+            int action = -1;
+            const std::size_t h = page.find(item + line.substr(n, q - n) + "\"");
+            const std::size_t hs = h == std::string::npos ? h : page.find("Heading=\"", h), he = hs == std::string::npos ? hs : page.find('"', hs + 9);
+            const std::string heading = he == std::string::npos ? std::string() : row_heading(page.substr(hs + 9, he - hs - 9));
+            for (std::size_t k = 0; k < labels.size() && action < 0; ++k)
+                if (labels[k] == heading)
+                    for (int a = 0; a < kActionCount; ++a)
+                        if (g_row_names[k].second == std::string("Key_") + kActions[a].name) action = a;
+            const std::size_t st = line.find("Style=\"{StaticResource "), se = st == std::string::npos ? st : line.find('}', st);
+            if (action >= 0 && se != std::string::npos) key_styles.emplace_back(line.substr(st + 23, se - st - 23), action);
+        }
         // its property, for find_descriptors: {Binding FH2Mod_<n>}
         const std::size_t b = line.find(bound), be = b == std::string::npos ? b : line.find('}', b);
         const std::size_t h = page.find(item + line.substr(n, q - n) + "\"");
@@ -5576,6 +5858,7 @@ bool filter_mods_page(std::string& page) {
     replace_once(page, selected, "");
     g_open_props = props;
     replace_once(page, title, "Content=\"" + tile_title() + "\"");
+    if (g_rebind_ok) rebind_page(page, key_styles);
     return true;
 }
 
@@ -5963,6 +6246,7 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* api) {
         return 0;
     }
     add_keyboard_rows();
+    add_rebind_texts();
     if (g_keyboard) write_key_icons();   // before the game reads its files
     if (HANDLE t = CreateThread(nullptr, 0, start, nullptr, 0, nullptr)) CloseHandle(t);
     return 0;

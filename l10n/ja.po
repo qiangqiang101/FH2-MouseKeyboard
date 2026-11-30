@@ -343,3 +343,9 @@ msgstr "オン"
 
 msgid "The keys and the mouse are set on their own page: Pause > Settings > Keyboard & Mouse. The controller's buttons are under Pause > Settings > Controls."
 msgstr "キーとマウスは専用ページで設定します: ポーズ > 設定 > キーボードとマウス。コントローラーのボタンはポーズ > 設定 > 操作にあります。"
+
+msgid "To change a key, press Enter on its row, then the key."
+msgstr "キーを変更するには、その行で Enter を押してから、使うキーを押します。"
+
+msgid "Press the key for {action}. Esc cancels."
+msgstr "{action} のキーを押してください。Esc でキャンセル。"

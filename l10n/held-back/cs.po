@@ -343,3 +343,9 @@ msgstr "Zapnuto"
 
 msgid "The keys and the mouse are set on their own page: Pause > Settings > Keyboard & Mouse. The controller's buttons are under Pause > Settings > Controls."
 msgstr "Klávesy a myš se nastavují na vlastní stránce: Pauza > Nastavení > Klávesnice a myš. Tlačítka ovladače jsou v Pauza > Nastavení > Ovládání."
+
+msgid "To change a key, press Enter on its row, then the key."
+msgstr "Chceš-li změnit klávesu, stiskni na jejím řádku Enter a pak tu klávesu."
+
+msgid "Press the key for {action}. Esc cancels."
+msgstr "Stiskni klávesu pro {action}. Esc zruší."

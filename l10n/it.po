@@ -343,3 +343,9 @@ msgstr "Attivato"
 
 msgid "The keys and the mouse are set on their own page: Pause > Settings > Keyboard & Mouse. The controller's buttons are under Pause > Settings > Controls."
 msgstr "I tasti e il mouse si impostano nella loro pagina: Pausa > Impostazioni > Tastiera e mouse. I pulsanti del controller sono in Pausa > Impostazioni > Comandi."
+
+msgid "To change a key, press Enter on its row, then the key."
+msgstr "Per cambiare un tasto, premi Invio sulla sua riga e poi il tasto."
+
+msgid "Press the key for {action}. Esc cancels."
+msgstr "Premi il tasto per {action}. Esc annulla."

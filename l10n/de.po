@@ -343,3 +343,9 @@ msgstr "An"
 
 msgid "The keys and the mouse are set on their own page: Pause > Settings > Keyboard & Mouse. The controller's buttons are under Pause > Settings > Controls."
 msgstr "Die Tasten und die Maus stellst du auf einer eigenen Seite ein: Pause > Einstellungen > Tastatur & Maus. Die Controllertasten findest du unter Pause > Einstellungen > Steuerung."
+
+msgid "To change a key, press Enter on its row, then the key."
+msgstr "Um eine Taste zu ändern, drücke Enter in ihrer Zeile und dann die Taste."
+
+msgid "Press the key for {action}. Esc cancels."
+msgstr "Drücke die Taste für {action}. Esc bricht ab."

@@ -343,3 +343,9 @@ msgstr "Be"
 
 msgid "The keys and the mouse are set on their own page: Pause > Settings > Keyboard & Mouse. The controller's buttons are under Pause > Settings > Controls."
 msgstr "A billentyűket és az egeret saját oldalon állíthatod be: Szünet > Beállítások > Billentyűzet és egér. A kontroller gombjai a Szünet > Beállítások > Irányítás alatt vannak."
+
+msgid "To change a key, press Enter on its row, then the key."
+msgstr "Billentyű cseréjéhez nyomd meg az Entert a sorában, majd a billentyűt."
+
+msgid "Press the key for {action}. Esc cancels."
+msgstr "Nyomd meg a billentyűt ehhez: {action}. Az Esc megszakítja."

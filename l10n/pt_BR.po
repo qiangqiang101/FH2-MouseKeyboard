@@ -343,3 +343,9 @@ msgstr "Ligado"
 
 msgid "The keys and the mouse are set on their own page: Pause > Settings > Keyboard & Mouse. The controller's buttons are under Pause > Settings > Controls."
 msgstr "As teclas e o mouse ficam na própria página: Pausa > Configurações > Teclado e mouse. Os botões do controle ficam em Pausa > Configurações > Controles."
+
+msgid "To change a key, press Enter on its row, then the key."
+msgstr "Para trocar uma tecla, aperte Enter na linha dela e depois a tecla."
+
+msgid "Press the key for {action}. Esc cancels."
+msgstr "Aperte a tecla para {action}. Esc cancela."

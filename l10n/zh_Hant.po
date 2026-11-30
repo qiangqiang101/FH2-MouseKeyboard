@@ -343,3 +343,9 @@ msgstr "開啟"
 
 msgid "The keys and the mouse are set on their own page: Pause > Settings > Keyboard & Mouse. The controller's buttons are under Pause > Settings > Controls."
 msgstr "按鍵與滑鼠在專屬頁面設定：暫停 > 設定 > 鍵盤與滑鼠。控制器按鈕在暫停 > 設定 > 操作。"
+
+msgid "To change a key, press Enter on its row, then the key."
+msgstr "要更改按鍵，請在該列按 Enter，再按下要使用的按鍵。"
+
+msgid "Press the key for {action}. Esc cancels."
+msgstr "請按下 {action} 的按鍵。按 Esc 取消。"

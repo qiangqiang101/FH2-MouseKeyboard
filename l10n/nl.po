@@ -343,3 +343,9 @@ msgstr "Aan"
 
 msgid "The keys and the mouse are set on their own page: Pause > Settings > Keyboard & Mouse. The controller's buttons are under Pause > Settings > Controls."
 msgstr "De toetsen en de muis stel je in op een eigen pagina: Pauze > Instellingen > Toetsenbord en muis. De knoppen van de controller staan onder Pauze > Instellingen > Besturing."
+
+msgid "To change a key, press Enter on its row, then the key."
+msgstr "Om een toets te wijzigen, druk je op Enter in de rij en dan op de toets."
+
+msgid "Press the key for {action}. Esc cancels."
+msgstr "Druk op de toets voor {action}. Esc annuleert."

@@ -343,3 +343,9 @@ msgstr "Вкл."
 
 msgid "The keys and the mouse are set on their own page: Pause > Settings > Keyboard & Mouse. The controller's buttons are under Pause > Settings > Controls."
 msgstr "Клавиши и мышь настраиваются на отдельной странице: Пауза > Настройки > Клавиатура и мышь. Кнопки контроллера — в разделе Пауза > Настройки > Управление."
+
+msgid "To change a key, press Enter on its row, then the key."
+msgstr "Чтобы сменить клавишу, нажмите Enter в её строке, а затем нужную клавишу."
+
+msgid "Press the key for {action}. Esc cancels."
+msgstr "Нажмите клавишу для: {action}. Esc — отмена."

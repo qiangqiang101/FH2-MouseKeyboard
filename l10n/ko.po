@@ -343,3 +343,9 @@ msgstr "켜기"
 
 msgid "The keys and the mouse are set on their own page: Pause > Settings > Keyboard & Mouse. The controller's buttons are under Pause > Settings > Controls."
 msgstr "키와 마우스는 전용 페이지에서 설정합니다: 일시 정지 > 설정 > 키보드 및 마우스. 컨트롤러 버튼은 일시 정지 > 설정 > 조작에 있습니다."
+
+msgid "To change a key, press Enter on its row, then the key."
+msgstr "키를 바꾸려면 해당 줄에서 Enter를 누른 다음 사용할 키를 누르세요."
+
+msgid "Press the key for {action}. Esc cancels."
+msgstr "{action}에 쓸 키를 누르세요. Esc로 취소합니다."
