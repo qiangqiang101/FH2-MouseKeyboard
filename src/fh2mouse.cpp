@@ -460,6 +460,7 @@ const char* const kKeyChoices[] = {
 constexpr std::size_t kMaxChoices = 32;
 std::array<std::vector<std::string>, kActionCount> g_row_choices;   // what each row offers
 std::vector<std::pair<std::string, std::string>> g_row_names;       // our rows: label (its English), key
+std::vector<std::string> g_row_descs;                                // ... and each one's description (its English)
 
 // Text for the pages' XAML (as the platform escapes our labels).
 std::string xml_escape(const std::string& s) {
@@ -818,7 +819,10 @@ void set_up_controller_rows() {
 void add_keyboard_rows() {
     if (g_api->api_version < 9) return;
     auto add_row = [](const FH2Setting& s) {
-        if (g_api->add_setting(g_mod, &s)) g_row_names.emplace_back(lang::english(s.label), s.key);
+        if (g_api->add_setting(g_mod, &s)) {
+            g_row_names.emplace_back(lang::english(s.label), s.key);
+            g_row_descs.emplace_back(lang::english(s.description));
+        }
     };
     FH2Setting on{};
     on.size        = sizeof on;
@@ -5513,7 +5517,15 @@ bool filter_mods_page(std::string& page) {
         const std::size_t h = el.find("Heading=\""), he = h == std::string::npos ? h : el.find('"', h + 9);
         if (he == std::string::npos) continue;
         const std::string heading = row_heading(el.substr(h + 9, he - h - 9));
-        if (std::find(labels.begin(), labels.end(), heading) != labels.end()) mine.push_back(page.substr(n, q - n));
+        const auto at = std::find(labels.begin(), labels.end(), heading);
+        if (at == labels.end()) continue;
+        mine.push_back(page.substr(n, q - n));
+        // Its description as ours: the platform ends a row with many choices with "Press A to pick from a list."
+        // (2.9.1), but that list is YOUR MODS' own, and A does nothing on this page.
+        const std::size_t k = static_cast<std::size_t>(at - labels.begin());
+        const std::size_t d = el.find("Description=\""), de = d == std::string::npos ? d : el.find('"', d + 13);
+        if (de != std::string::npos && k < g_row_descs.size())
+            page.replace(n + d + 13, de - d - 13, xml_escape(lang::tr(g_row_descs[k].c_str())));
     }
     std::size_t l = page.find(list_at);
     l = l == std::string::npos ? l : page.find('>', l);
