@@ -3777,6 +3777,35 @@ bool tab_click(uint8_t* ctl) {
     return true;
 }
 
+// ---- a click that asks for pad presses -----------------------------------------------------------
+// Another mod's control can say what a click on it is: its Tag a text "FH2Mouse:<button> <count>",
+// e.g. "FH2Mouse:RB 3" (GridCarMenu's group tabs: as many RB or LB presses as get to that group).
+// Buttons: LB, RB. A Tag "FH2Mouse:" with nothing after it is a click that does nothing.
+constexpr uintptr_t RVA_TAG_DP = 0x36C31B8;   // FrameworkElement::TagProperty
+uint8_t* dp_object(uint8_t* el, uintptr_t dp_rva);
+
+bool tag_click(uint8_t* ctl) {
+    uint8_t* tag = ctl ? dp_object(ctl, RVA_TAG_DP) : nullptr;
+    if (!tag || std::strcmp(rtti_name(tag), ".?AVString@AVUI@@") != 0) return false;
+    const wchar_t* text = at<const wchar_t*>(tag, 0x28);
+    const int n         = at<int>(tag, 0x30);
+    static const wchar_t prefix[] = L"FH2Mouse:";
+    constexpr int np = sizeof prefix / sizeof prefix[0] - 1;
+    if (!text || n < np || n > 64 || std::wcsncmp(text, prefix, np) != 0) return false;
+    const std::wstring ask(text + np, n - np);
+    int key = 0, count = 0;
+    if (ask.size() > 3 && (ask.compare(0, 3, L"LB ") == 0 || ask.compare(0, 3, L"RB ") == 0)) {
+        key   = ask[0] == L'L' ? KEY_LB : KEY_RB;
+        count = std::clamp(_wtoi(ask.c_str() + 3), 0, 99);
+    }
+    if (g_cfg.debug) logf("click on a control with a Tag: %d x %s", count, key == KEY_RB ? "RB" : "LB");
+    for (int i = 0; i < count; ++i) {
+        send_key(key, false, i ? frames(10) : 0);   // a moment for each press to land
+        send_key(key, true);
+    }
+    return true;
+}
+
 // ---- the map ------------------------------------------------------------------------------------
 // The map has a cursor of its own, which the stick moves over the map and the camera follows
 // once it strays too far from the middle. Here the map cursor sits under the mouse, a drag moves
@@ -4394,6 +4423,7 @@ void click_press() {
     uint8_t* ctl = hovered_control();
     if (help_click(ctl)) return;
     if (map_press()) return;
+    if (tag_click(ctl)) return;
     if (ctl && in_tab_row(ctl)) {
         tab_click(ctl);
         return;
