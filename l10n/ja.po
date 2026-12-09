@@ -254,6 +254,9 @@ msgstr "メニュー: 左スティック押し込み"
 msgid "Menu: right stick click"
 msgstr "メニュー: 右スティック押し込み"
 
+msgid "Menu: Menu button"
+msgstr "メニュー: メニューボタン"
+
 msgid "Controller layout"
 msgstr "コントローラー配置"
 

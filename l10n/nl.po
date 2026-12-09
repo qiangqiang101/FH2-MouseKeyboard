@@ -254,6 +254,9 @@ msgstr "Menu: linkerstick indrukken"
 msgid "Menu: right stick click"
 msgstr "Menu: rechterstick indrukken"
 
+msgid "Menu: Menu button"
+msgstr "Menu: Menu-knop"
+
 msgid "Controller layout"
 msgstr "Controllerindeling"
 

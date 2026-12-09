@@ -254,6 +254,9 @@ msgstr "Menu : clic du stick gauche"
 msgid "Menu: right stick click"
 msgstr "Menu : clic du stick droit"
 
+msgid "Menu: Menu button"
+msgstr "Menu : bouton Menu"
+
 msgid "Controller layout"
 msgstr "Disposition de la manette"
 

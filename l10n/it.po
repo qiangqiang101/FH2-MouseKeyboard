@@ -254,6 +254,9 @@ msgstr "Menu: clic levetta sinistra"
 msgid "Menu: right stick click"
 msgstr "Menu: clic levetta destra"
 
+msgid "Menu: Menu button"
+msgstr "Menu: pulsante Menu"
+
 msgid "Controller layout"
 msgstr "Layout del controller"
 

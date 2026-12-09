@@ -278,6 +278,9 @@ const Action kActions[] = {
     {"ButtonRT", "Menu: right trigger", "C", -1, 0, KEY_RT, true},
     {"ButtonLS", "Menu: left stick click", "F", -1, 0, KEY_LS_CLICK, true, 0x40ull},
     {"ButtonRS", "Menu: right stick click", "V", -1, 0, KEY_RS_CLICK, true, 0x80ull},
+    // The pad's Menu button in the menus (EventLab's SORT and its Blueprint Builder Library): Esc is Back
+    // there, and Pause only while driving.
+    {"ButtonMenu", "Menu: Menu button", "M", -1, 0, KEY_PAUSE, true, 0x10ull},
 };
 constexpr int kActionCount = sizeof kActions / sizeof kActions[0];
 constexpr int kMaxKeys     = 4;
@@ -2008,6 +2011,32 @@ float with_keys(float v, void* input, int context, int control) {
     return k ? std::max(-1.f, std::min(1.f, v + k)) : v;
 }
 
+// EventLab's interface (its include/eventlab_input.h): on its own screens, which read the pad with
+// XInput, it asks us for the keys' and the mouse's input once a frame (see "EventLab").
+struct EventLabInput {
+    uint32_t size;
+    uint32_t buttons;   // XInput's bits held
+    float lt, rt;       // 0..1
+    float lx, ly;       // -1..1, + right / forward
+    float yaw, pitch;   // radians since the last call, + right / up
+    float wheel;        // notches since the last call, + away
+    // (a later EventLab's: filled only when its size has them)
+    float cursor_x, cursor_y;   // the cursor in the window's client area, 0..1; -1 not shown
+    uint32_t mouse;             // the mouse's buttons held: 1 left, 2 right, 4 back, 8 forward (then the left isn't A)
+};
+struct EventLabInputApi {
+    uint32_t size;
+    uint32_t (*wants)(void);
+    void (*set_input)(void (*fn)(EventLabInput* in));
+};
+constexpr uint32_t kElKeys = 0x1, kElLook = 0x2, kElDrive = 0x4, kElTyping = 0x8;   // EVENTLAB_WANTS_*
+const EventLabInputApi* g_el = nullptr;
+uint32_t el_wants() { return g_el ? g_el->wants() : 0; }
+std::atomic<float> g_el_look_x{0}, g_el_look_y{0};   // the mouse's move, in pixels
+std::atomic<float> g_el_wheel{0};                    // the wheel's notches
+std::atomic<uint32_t> g_el_mouse{0};                 // its buttons down: left 1, right 2, side 4 / 8
+std::atomic<bool> g_el_now[kActionCount];            // each action's keys down now (keyboard_frame)
+
 // ---- free look ----------------------------------------------------------------------------------
 // The driving cameras look where the right stick points (0x103F9D0): the angle of (right - left,
 // up - back), from controls 12 / 11 / 9 / 10 read with GetDigital, and straight ahead again once
@@ -2044,8 +2073,9 @@ void look_frame() {
     HWND h           = g_hwnd.load();
     const bool front = h && GetForegroundWindow() == h;
     const bool drone = front && drone_flying();
-    const bool on    = drone || (g_cfg.free_look && front && o_get_digital && !g_in_menu.load() &&
-                                 GetTickCount() - g_look_asked.load() < 250);
+    const bool el    = front && !drone && (el_wants() & kElLook);   // EventLab's Blueprint Builder (see "EventLab")
+    const bool on    = drone || el || (g_cfg.free_look && front && o_get_digital && !g_in_menu.load() &&
+                                       GetTickCount() - g_look_asked.load() < 250);
     RECT r{};
     POINT mid{}, p{};
     if (on) GetClientRect(h, &r), mid = {r.right / 2, r.bottom / 2};
@@ -2059,10 +2089,11 @@ void look_frame() {
         SetCursorPos(mid.x, mid.y);
         return;
     }
-    if (drone) {   // the drone's, as far as it moved
+    if (drone || el) {   // the drone's (or EventLab's), as far as it moved
         g_look_yaw = 0;
         if (p.x != mid.x || p.y != mid.y) {
-            add(g_drone_look_x, static_cast<float>(p.x - mid.x)), add(g_drone_look_y, static_cast<float>(p.y - mid.y));
+            if (drone) add(g_drone_look_x, static_cast<float>(p.x - mid.x)), add(g_drone_look_y, static_cast<float>(p.y - mid.y));
+            else add(g_el_look_x, static_cast<float>(p.x - mid.x)), add(g_el_look_y, static_cast<float>(p.y - mid.y));
             SetCursorPos(mid.x, mid.y);
         }
         return;
@@ -3363,7 +3394,7 @@ std::string key_picture(const std::wstring& button, bool driving) {
         {L"B", {"Back"}, {}},
         {L"X", {"ButtonX"}, {"Interact"}},
         {L"Y", {"ButtonY"}, {}},
-        {L"Menu", {"Pause"}, {"Pause"}},
+        {L"Menu", {"ButtonMenu"}, {"Pause"}},
         {L"View", {"ButtonView"}, {"Interact"}},
         {L"LT", {"ButtonLT"}, {}},
         {L"RT", {"ButtonRT"}, {}},
@@ -4319,7 +4350,10 @@ bool driving_controls_on() {
 bool in_menu() {
     if (drone_flying()) return false;   // the drone has the driving input, as a menu would, but it's no menu
     const char* n = focus_name();
-    if (!*n || !std::strcmp(n, ".?AVTelemetry@@")) return false;
+    // nothing focused: a page with nothing on it to focus (an empty list: another mod's page) is still a menu, where
+    // the driving controls are off; Esc there is Back, not the driving Pause that does nothing
+    if (!*n) return o_get_digital && !driving_controls_on();
+    if (!std::strcmp(n, ".?AVTelemetry@@")) return false;
     if (std::strcmp(n, ".?AVUIWindow@@") != 0) return true;
     return !driving_controls_on();   // the HUD's window, but nothing to drive: a race's results
 }
@@ -4638,6 +4672,21 @@ void on_event(const Event& e) {
     }
     // The drone flying (see "Drone Mode"): left click looks at the car, right click's the way
     // out, the wheel zooms, and nothing else is clicked (a release still lets go of what it held).
+    // EventLab's screens (see "EventLab"): left click is A, right click B, the side buttons LB / RB and
+    // the wheel EventLab's; nothing's clicked in the game (a release still lets go of what it held).
+    if (!drone_flying() && (el_wants() & kElKeys)) switch (e.type) {
+        case Ev::LDown: g_el_mouse |= 1u; return;
+        case Ev::RDown: g_el_mouse |= 2u; return;
+        case Ev::X1Down: g_el_mouse |= 4u; return;
+        case Ev::X2Down: g_el_mouse |= 8u; return;
+        case Ev::Wheel: add(g_el_wheel, static_cast<float>(e.a) / WHEEL_DELTA); return;
+        case Ev::MDown: return;
+        case Ev::LUp: g_el_mouse &= ~1u; break;
+        case Ev::RUp: g_el_mouse &= ~2u; break;
+        case Ev::X1Up: g_el_mouse &= ~4u; break;
+        case Ev::X2Up: g_el_mouse &= ~8u; break;
+        default: break;
+        }
     if (drone_flying()) switch (e.type) {
         case Ev::LDown: g_drone_pressed |= kDroneLookAtCar; return;
         case Ev::RDown: g_drone_pressed |= kDroneExit; return;
@@ -5100,6 +5149,21 @@ void keyboard_frame() {
     static float repeat[kActionCount] = {};   // seconds to the next repeat
     static bool down[kActionCount]    = {};   // its key is down, wherever we are
     const bool flying                 = drone_flying();
+    const uint32_t el                 = flying ? 0 : el_wants();   // EventLab's screens (see "EventLab")
+    if (!(el & kElKeys)) g_el_mouse = 0;
+    static bool el_armed[kActionCount] = {};   // a key EventLab may see held: pressed while it could (below)
+    if (el & kElTyping) {   // a name's typed into EventLab's text box: the keys are its, the game gets none
+        for (int i = 0; i < kActionCount; ++i) g_held[i] = false, g_el_now[i] = false, el_armed[i] = false, down[i] = true;
+        return;
+    }
+    static int el_taken[kMaxKeys * 5] = {};   // while it drives: the keys EventLab takes (X, Y, View, Menu, Pause)
+    if (el & kElDrive) {
+        int n = 0;
+        for (const char* name : {"ButtonX", "ButtonY", "ButtonView", "ButtonMenu", "Pause"})
+            if (const int k = action_index(name); k >= 0)
+                for (int vk : g_action_keys[k]) el_taken[n++] = vk;
+        while (n < kMaxKeys * 5) el_taken[n++] = 0;
+    }
     for (int i = 0; i < kActionCount; ++i) {
         const Action& a = kActions[i];
         bool now        = false;
@@ -5113,6 +5177,10 @@ void keyboard_frame() {
         // the drive gives it back, and the pause menu opens and closes over and over.
         const bool pressed = now && !down[i];
         down[i]            = now;
+        // for EventLab's screens (eventlab_input): from a press made while they could see it, as the pad's
+        // buttons are held (Enter that closes a text box, or chose EDIT EVENT, isn't an A on the page after it)
+        el_armed[i]        = now && (el_armed[i] || pressed);
+        g_el_now[i]        = front && el_armed[i];
         if (a.control == kInteractControl && !a.menu) g_interact_down = now;   // for the story's prompts (car_locked)
         const bool here    = a.menu == menu;
         static bool armed[kActionCount] = {};
@@ -5121,6 +5189,17 @@ void keyboard_frame() {
             armed[i] = false, until[i] = 0;
             g_held[i] = flying && now && is_drone_action(a.name);
             if (flying && pressed) g_drone_pressed |= drone_press(a.name);
+            continue;
+        }
+        // EventLab's screen is up: its keys are all EventLab's (eventlab_input); while it drives, only those on
+        // its X, Y, View and Menu (and Pause, its Menu too): the game's pause menu doesn't open over it.
+        bool el_key = (el & kElKeys) != 0;
+        if (!el_key && (el & kElDrive) && !a.menu)
+            for (int vk : g_action_keys[i])
+                for (int t : el_taken) el_key = el_key || (vk && vk == t);
+        if (el_key) {
+            armed[i] = false, until[i] = 0;
+            g_held[i] = false;
             continue;
         }
         armed[i] = now && here && (armed[i] || pressed);
@@ -5288,6 +5367,85 @@ void hook_drone() {
     g_drone->set_input(drone_input);
     if (!g_key_pictures.empty()) g_drone->set_help_keys(&kDroneHelpKeys);
     logf("ANNA Drone Mode is here: the Drone keys and the mouse fly it");
+}
+
+// ---- EventLab -----------------------------------------------------------------------------------
+// EventLab (fh2-mods\EventLab.dll) reads the pad itself, with XInput, on its own screens: the
+// Blueprint Builder, the route creator, its event page and their menus. The pad buttons our keys
+// hold for the game don't reach them, so its interface asks us once a frame instead, and says what
+// its screen wants (EVENTLAB_WANTS_*):
+// - its keys (a menu, the event page): the menu keys are its buttons (Enter A, Esc B, the arrows the
+//   d-pad...), left click A, right click B, the side buttons LB / RB, the wheel its; the game gets none.
+// - and the look (the Blueprint Builder's free camera): the Drone keys fly it (W A S D, Q / E down and
+//   up, as the left stick and the triggers), the mouse looks round, held in the middle as for the drone.
+// - its drive (the route creator): the game drives, and only the X, Y, View and Menu keys (Pause its
+//   Menu too, Route Options) are EventLab's; the game gets nothing on those keys meanwhile.
+// - typing (its text box, Azimuth's keyboard, is up): no key does anything, the letters are the box's.
+
+// EventLab's camera or world thread, once a frame while one of its screens is up.
+void eventlab_input(EventLabInput* in) {
+    if (!in || in->size < offsetof(EventLabInput, cursor_x)) return;
+    const bool mouse_too = in->size >= sizeof(EventLabInput);   // it clicks what's under the cursor itself
+    const uint32_t el = el_wants();
+    auto held = [](const char* name) {
+        const int i = action_index(name);
+        return i >= 0 && g_el_now[i].load() ? 1.f : 0.f;
+    };
+    static const struct { const char* action; uint32_t bit; bool drive; } kButtons[] = {
+        {"Accept", 0x1000, false},   {"Back", 0x2000, false},     {"ButtonX", 0x4000, true}, {"ButtonY", 0x8000, true},
+        {"PreviousTab", 0x100, false}, {"NextTab", 0x200, false}, {"ButtonMenu", 0x10, true}, {"Pause", 0x10, true},
+        {"ButtonView", 0x20, true},  {"ButtonLS", 0x40, false},   {"ButtonRS", 0x80, false}, {"Up", 0x1, false},
+        {"Down", 0x2, false},        {"Left", 0x4, false},        {"Right", 0x8, false},
+    };
+    uint32_t b = 0;
+    for (const auto& k : kButtons)
+        if (((el & kElKeys) || ((el & kElDrive) && k.drive)) && held(k.action)) {
+            if (!std::strcmp(k.action, "Pause") && (el & kElKeys)) continue;   // Esc is Back there
+            b |= k.bit;
+        }
+    if (el & kElKeys) {
+        const uint32_t m = g_el_mouse.load();
+        if ((m & 1) && !mouse_too) b |= 0x1000;
+        if (m & 2) b |= 0x2000;
+        if (m & 4) b |= 0x100;
+        if (m & 8) b |= 0x200;
+        in->lt    = std::max(held("ButtonLT"), held("DroneDown"));
+        in->rt    = std::max(held("ButtonRT"), held("DroneUp"));
+        in->lx    = held("DroneRight") - held("DroneLeft");
+        in->ly    = held("DroneForward") - held("DroneBack");
+        in->wheel = take(g_el_wheel);
+        if (el & kElLook) {
+            const float per = kLookPerPixel * g_cfg.look_percent.load() / 50.f;
+            in->yaw         = take(g_el_look_x) * per;
+            in->pitch       = -take(g_el_look_y) * per;   // the mouse up looks up
+        }
+    }
+    if (!(el & kElLook)) take(g_el_look_x), take(g_el_look_y);
+    in->buttons = b;
+    if (mouse_too) {
+        // its menus: where the cursor is (not while the mouse looks round: it's held in the middle then)
+        in->cursor_x = in->cursor_y = -1;
+        in->mouse                   = (el & kElKeys) ? g_el_mouse.load() : 0;
+        RECT r{};
+        const int cx = g_cx.load(), cy = g_cy.load();
+        if ((el & kElKeys) && !(el & kElLook) && !g_looking.load() && cx >= 0 && cy >= 0 && g_hwnd.load() && GetClientRect(g_hwnd.load(), &r) &&
+            r.right > 0 && r.bottom > 0) {
+            in->cursor_x = std::min(1.f, static_cast<float>(cx) / r.right);
+            in->cursor_y = std::min(1.f, static_cast<float>(cy) / r.bottom);
+        }
+    }
+}
+
+// Once every mod has started: EventLab's interface, if it's there.
+void hook_eventlab() {
+    g_el = static_cast<const EventLabInputApi*>(g_api->get_interface("EventLab.Input", 1));
+    if (!g_el) return;
+    if (g_el->size < sizeof(EventLabInputApi)) {
+        g_el = nullptr;
+        return;
+    }
+    g_el->set_input(eventlab_input);
+    logf("EventLab is here: the keys and the mouse work its screens");
 }
 
 // ---- FnFNitro ----------------------------------------------------------------------------------
@@ -6213,6 +6371,7 @@ DWORD WINAPI start(LPVOID) {
     if (g_api->api_version >= 2 && g_api->wait_for_mods(60000)) {
         if ((g_anna = static_cast<const FH2AnnaApi*>(g_api->get_interface("FH2ANNA", 1)))) logf("FH2 ANNA is here: the ANNA keys work it");
         hook_drone();
+        hook_eventlab();
     }
     g_arrow = LoadCursorW(nullptr, IDC_ARROW);
     if (HANDLE t = CreateThread(nullptr, 0, window_thread, nullptr, 0, nullptr)) CloseHandle(t);

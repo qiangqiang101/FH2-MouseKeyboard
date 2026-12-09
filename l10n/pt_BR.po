@@ -254,6 +254,9 @@ msgstr "Menu: clique analógico esq."
 msgid "Menu: right stick click"
 msgstr "Menu: clique analógico dir."
 
+msgid "Menu: Menu button"
+msgstr "Menu: botão Menu"
+
 msgid "Controller layout"
 msgstr "Layout do controle"
 

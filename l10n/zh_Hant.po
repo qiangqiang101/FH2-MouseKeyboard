@@ -254,6 +254,9 @@ msgstr "選單：按下左搖桿"
 msgid "Menu: right stick click"
 msgstr "選單：按下右搖桿"
 
+msgid "Menu: Menu button"
+msgstr "選單：選單按鈕"
+
 msgid "Controller layout"
 msgstr "控制器配置"
 

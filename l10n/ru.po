@@ -254,6 +254,9 @@ msgstr "Меню: нажатие левого стика"
 msgid "Menu: right stick click"
 msgstr "Меню: нажатие правого стика"
 
+msgid "Menu: Menu button"
+msgstr "Меню: кнопка Меню"
+
 msgid "Controller layout"
 msgstr "Раскладка контроллера"
 

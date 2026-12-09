@@ -254,6 +254,9 @@ msgstr "Menu: wciśnięcie lewej gałki"
 msgid "Menu: right stick click"
 msgstr "Menu: wciśnięcie prawej gałki"
 
+msgid "Menu: Menu button"
+msgstr "Menu: przycisk Menu"
+
 msgid "Controller layout"
 msgstr "Układ kontrolera"
 
