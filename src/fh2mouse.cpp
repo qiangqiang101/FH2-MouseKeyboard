@@ -8,6 +8,9 @@
 //     wheel = d-pad up/down, back/forward side buttons = LB/RB.
 // Pages then behave exactly as they do with a controller.
 #include "fh2mod.h"
+extern "C" {
+#include "hde/hde64.h"   // MinHook's (the platform's third_party): code_differs' instruction by instruction check
+}
 #include "key_art.h"
 #include "lang.h"
 
@@ -43,6 +46,91 @@ const FH2ModApi* g_api = nullptr;
 FH2Mod* g_mod          = nullptr;
 uint8_t* g_base        = nullptr;
 
+// Which game runs: Forza Horizon 2 (the 24 Nov 2015 exe the offsets here are from) or Forza Horizon 2 Presents Fast &
+// Furious (the 27 Jul 2015 exe, platform 2.10.0 / API 13). Fast & Furious is a build of the same game: the code is
+// there too, at other offsets (ff_offsets.inc). rv(fh2 offset) is the running game's; 0 when Fast & Furious's isn't
+// known, which start() checks for all of them before anything is hooked.
+bool g_ff = false;
+struct FfPair { uintptr_t fh2, ff; };
+constexpr FfPair kFF[] = {
+#include "ff_offsets.inc"
+};
+uintptr_t rv(uintptr_t fh2) {
+    if (!g_ff) return fh2;
+    for (const FfPair& p : kFF)
+        if (p.fh2 == fh2) return p.ff;
+    return 0;
+}
+// A value for each game: FH2's, or Fast & Furious's.
+template <class T> T ff(T fh2, T ff_value) { return g_ff ? ff_value : fh2; }
+// The game's mods folder: fh2-mods, or fh2ff-mods in Fast & Furious.
+std::wstring mods_dir() { return std::wstring(g_api->azimuth_dir) + (g_ff ? L"\\fh2ff-mods\\" : L"\\fh2-mods\\"); }
+// The game's code at `actual` is what's expected: the same bytes in FH2; in Fast & Furious the same instructions, only
+// the addresses in them (rip-relative, branch targets, 64-bit immediates) differing. Nonzero when it differs (memcmp's
+// sense).
+// The game's bytes at `at` as the exe on disk has them (forza_durango_release_final.exe in the game folder), so a
+// check isn't fooled by another mod's hook there already (the platform shares a hooked function between mods). False
+// if the exe can't be read: then the bytes in memory.
+bool disk_bytes(const uint8_t* at, uint8_t* out, std::size_t n) {
+    struct Section { uint32_t va, size, raw, raw_size; };
+    static std::vector<Section> sections;
+    static HANDLE exe = INVALID_HANDLE_VALUE;
+    static bool tried = false;
+    static std::mutex mx;
+    std::lock_guard<std::mutex> lock(mx);
+    if (!tried) {
+        tried = true;
+        if (g_api->game_dir && *g_api->game_dir)
+            exe = CreateFileW((std::wstring(g_api->game_dir) + L"\\forza_durango_release_final.exe").c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (exe != INVALID_HANDLE_VALUE) {
+            const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(g_base);
+            const auto* nt  = reinterpret_cast<const IMAGE_NT_HEADERS64*>(g_base + dos->e_lfanew);
+            const auto* sh  = IMAGE_FIRST_SECTION(nt);
+            for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i)
+                sections.push_back({sh[i].VirtualAddress, sh[i].Misc.VirtualSize, sh[i].PointerToRawData, sh[i].SizeOfRawData});
+        }
+    }
+    if (exe == INVALID_HANDLE_VALUE || !at || at < g_base) return false;
+    const uintptr_t rva = static_cast<uintptr_t>(at - g_base);
+    for (const Section& sec : sections) {
+        if (rva < sec.va || rva + n > sec.va + std::min(sec.size, sec.raw_size)) continue;
+        OVERLAPPED o{};
+        const uint64_t off = sec.raw + (rva - sec.va);
+        o.Offset     = static_cast<DWORD>(off);
+        o.OffsetHigh = static_cast<DWORD>(off >> 32);
+        DWORD got    = 0;
+        return ReadFile(exe, out, static_cast<DWORD>(n), &got, &o) && got == n;
+    }
+    return false;
+}
+
+int code_differs(const void* actual_p, const void* expect_p, std::size_t n) {
+    const auto* expect = static_cast<const uint8_t*>(expect_p);
+    if (!actual_p || !expect || n > 256) return 1;
+    uint8_t disk[256];
+    const auto* actual = disk_bytes(static_cast<const uint8_t*>(actual_p), disk, n) ? disk : static_cast<const uint8_t*>(actual_p);
+    if (!g_ff) return std::memcmp(actual, expect, n);
+    // Decoded from copies with room after the n bytes for an instruction's longest form.
+    uint8_t e[256 + 16]{}, a[256 + 16]{};
+    std::memcpy(e, expect, n);
+    std::memcpy(a, actual, n);
+    for (std::size_t i = 0; i < n;) {
+        hde64s he{}, ha{};
+        const unsigned le = hde64_disasm(e + i, &he), la = hde64_disasm(a + i, &ha);
+        if (!le || le != la || (he.flags & F_ERROR) || (ha.flags & F_ERROR)) return std::memcmp(e + i, a + i, n - i);
+        const unsigned imm = (he.flags & F_IMM64) ? 8 : (he.flags & F_IMM32) ? 4 : (he.flags & F_IMM16) ? 2 : (he.flags & F_IMM8) ? 1 : 0;
+        unsigned mask_at = 0, mask_n = 0;
+        if ((he.flags & F_MODRM) && he.modrm_mod == 0 && he.modrm_rm == 5) mask_at = le - imm - 4, mask_n = 4;   // [rip+disp32]
+        else if (he.flags & F_RELATIVE) mask_at = le - imm, mask_n = imm;                                         // call, jmp, jcc
+        else if (imm == 8) mask_at = le - 8, mask_n = 8;                                                          // mov r64, imm64
+        for (unsigned k = 0; k < le && i + k < n; ++k)
+            if ((k < mask_at || k >= mask_at + mask_n) && e[i + k] != a[i + k]) return 1;
+        i += le;
+    }
+    return 0;
+}
+
 // ---- the game (24 November 2015 build), offsets from its base -------------------------------
 
 constexpr uintptr_t RVA_UI_UPDATE_SLOT = 0x2ECFBF8;   // UserInterface vtable slot 15: Update(this, float dt)
@@ -71,7 +159,7 @@ constexpr uintptr_t RVA_SELECTED_ITEM_DP = 0x36CF118; // Selector::SelectedItemP
 // units from the middle to the top and bottom edges.
 constexpr uintptr_t VT_MAP_SCENE       = 0x2DFED48;
 constexpr uintptr_t VT_MAP_CONTROLLER  = 0x2D9CD48;
-constexpr uintptr_t MAP_CONTROLLER     = 0x410;   // MapScene: its controller
+#define MAP_CONTROLLER ff<uintptr_t>(0x410, 0x428)   // MapScene: its controller (the controller's fields are the same in both)
 constexpr uintptr_t MAP_POS_X          = 0x2C0;   // controller: the map cursor, in the world (x, y, z)
 constexpr uintptr_t MAP_POS_Z          = 0x2C8;
 constexpr uintptr_t MAP_TARGET_X       = 0x2D0;   // controller: where the camera is going (x, y, z)
@@ -164,7 +252,7 @@ using DpGetValueFn  = void* (*)(void* obj, uint8_t** out, void* property);
 
 UpdateFn o_update = nullptr;
 
-template <class F> F game(uintptr_t rva) { return reinterpret_cast<F>(g_base + rva); }
+template <class F> F game(uintptr_t rva) { return reinterpret_cast<F>(g_base + rv(rva)); }
 template <class T> T at(const void* p, uintptr_t off) { return *reinterpret_cast<T const*>(static_cast<const uint8_t*>(p) + off); }
 template <class T> T& at_ref(void* p, uintptr_t off) { return *reinterpret_cast<T*>(static_cast<uint8_t*>(p) + off); }
 
@@ -281,8 +369,14 @@ const Action kActions[] = {
     // The pad's Menu button in the menus (EventLab's SORT and its Blueprint Builder Library): Esc is Back
     // there, and Pause only while driving.
     {"ButtonMenu", "Menu: Menu button", "M", -1, 0, KEY_PAUSE, true, 0x10ull},
+    // Fast & Furious's garage changes car by the left stick, its pad bits (not the d-pad's, which cycle the radio there).
+    {"StickLeft", "Menu: left stick left", "A", -1, 0, 0, true, 0x200000ull},
+    {"StickRight", "Menu: left stick right", "D", -1, 0, 0, true, 0x400000ull},
 };
 constexpr int kActionCount = sizeof kActions / sizeof kActions[0];
+// An action's name on its row: Fast & Furious's own nitrous is the Nitro key's without FnFNitro.
+inline bool is_stick_action(const char* name) { return !std::strcmp(name, "StickLeft") || !std::strcmp(name, "StickRight"); }
+inline const char* action_label(int i) { return g_ff && !std::strcmp(kActions[i].name, "Nitro") ? "Nitro" : kActions[i].label; }
 constexpr int kMaxKeys     = 4;
 bool g_keyboard            = true;
 bool g_key_icons_on        = true;   // the help bar shows the keys while they're used (see "Key icons")
@@ -493,7 +587,7 @@ void key_text_get(void* user, void*, char* out, std::size_t size) {
 void prompt_get(void*, void* page, char* out, std::size_t size) {
     g_kbm_obj   = page;
     const int c = g_capture.load();
-    copy_text(out, size, c >= 0 && c < kActionCount ? fh2_fill(lang::tr("Press the key for {action}. Esc cancels."), {{"action", lang::tr(kActions[c].label)}})
+    copy_text(out, size, c >= 0 && c < kActionCount ? fh2_fill(lang::tr("Press the key for {action}. Esc cancels."), {{"action", lang::tr(action_label(c))}})
                                                     : std::string(lang::tr("To change a key, press Enter on its row, then the key.")));
 }
 
@@ -538,7 +632,7 @@ const Preset kPresets[] = {
     {"AZERTY",
      {{"Gas", "Z"}, {"Brake", "S"}, {"SteerLeft", "Q"}, {"SteerRight", "D"}, {"ShiftUp", "E"}, {"ShiftDown", "A"},
       {"Clutch", "LShift"}, {"Horn", "H"}, {"ButtonLT", "W"}, {"DroneForward", "Z"}, {"DroneLeft", "Q"},
-      {"DroneDown", "A"}}},
+      {"DroneDown", "A"}, {"StickLeft", "Q"}}},
     {"QWERTZ",
      {{"Gas", "W"}, {"Brake", "S"}, {"SteerLeft", "A"}, {"SteerRight", "D"}, {"ShiftUp", "E"}, {"ShiftDown", "Q"},
       {"Clutch", "LShift"}, {"Horn", "H"}, {"ButtonLT", "Y"}, {"ButtonY", "Z"}}},
@@ -700,6 +794,7 @@ const PadAction kPadActions[] = {
     {"RadioLeft", "Previous station"},
     {"RadioRight", "Next station"},
     {"Map", "Map"},
+    {"Nitrous", "Nitrous"},   // Fast & Furious only (its names table has it last); left out in FH2
 };
 // The game's other names a layout can hold, which no layout of its own uses: the ini takes them.
 const char* const kPadOtherActions[] = {"LookStraightBack", "MiniLeaderboard"};
@@ -720,23 +815,33 @@ std::array<std::vector<std::string>, kPadButtonCount> g_pad_labels;    // ... an
 const char* pad_action_name(const std::string& text) {
     if (text.empty() || !_stricmp(text.c_str(), "none")) return "";
     for (const PadAction& a : kPadActions)
-        if (*a.name && !_stricmp(text.c_str(), a.name)) return a.name;
+        if (*a.name && (g_ff || std::strcmp(a.name, "Nitrous")) && !_stricmp(text.c_str(), a.name)) return a.name;
     for (const char* n : kPadOtherActions)
         if (!_stricmp(text.c_str(), n)) return n;
     return nullptr;
 }
 
+// Fast & Furious keeps its own layout ([Controller FF]): its layouts have Nitrous, FH2's can't, and its layout 1
+// differs from FH2's there (Nitrous on LB, Clutch on the right stick's click).
+const wchar_t* pad_section() { return g_ff ? L"Controller FF" : L"Controller"; }
+const char* pad_stock(int c) {
+    if (g_ff && !std::strcmp(kPadButtons[c].column, "LeftShoulder")) return "Nitrous";
+    if (g_ff && !std::strcmp(kPadButtons[c].column, "RightThumbButton")) return "Clutch";
+    return kPadButtons[c].stock;
+}
+
 void load_controller(const std::wstring& ini) {
     wchar_t probe[4];
-    if (!GetPrivateProfileSectionW(L"Controller", probe, 4, ini.c_str())) {
+    if (!GetPrivateProfileSectionW(pad_section(), probe, 4, ini.c_str())) {
         std::string text = "\r\n; The controller's layout (also on Pause > Settings > Controls). Enabled=0 turns the remapping\r\n"
                            "; off (its row is first there): the game's layouts as they are, and no other rows. Custom=0 uses the\r\n"
                            "; layout picked in Settings > Controls; Custom=1 uses the buttons below instead. Each button\r\n"
                            "; gets one action: Gas, Brake, Handbrake, ShiftUp, ShiftDown, Clutch, SwitchCamera,\r\n"
                            "; LookForward, LookBack, LookLeft, LookRight, Rewind, PhotoMode, Telemetry, RadioLeft,\r\n"
-                           "; RadioRight, Map, or None. The left stick's left / right always steers.\r\n"
-                           "[Controller]\r\nEnabled=1\r\nCustom=0\r\n";
-        for (const PadButton& b : kPadButtons) text += std::string(b.column) + "=" + (*b.stock ? b.stock : "None") + "\r\n";
+                           "; RadioRight, Map, or None (and Nitrous, in Fast & Furious's [Controller FF]). The left stick's\r\n"
+                           "; left / right always steers.\r\n";
+        text += g_ff ? "[Controller FF]\r\nEnabled=1\r\nCustom=0\r\n" : "[Controller]\r\nEnabled=1\r\nCustom=0\r\n";
+        for (int c = 0; c < kPadButtonCount; ++c) text += std::string(kPadButtons[c].column) + "=" + (*pad_stock(c) ? pad_stock(c) : "None") + "\r\n";
         if (HANDLE f = CreateFileW(ini.c_str(), FILE_APPEND_DATA, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             f != INVALID_HANDLE_VALUE) {
             DWORD n = 0;
@@ -745,17 +850,17 @@ void load_controller(const std::wstring& ini) {
         }
     }
     std::lock_guard<std::mutex> lock(g_pad_mx);
-    g_pad_enabled = GetPrivateProfileIntW(L"Controller", L"Enabled", 1, ini.c_str()) != 0;
-    g_pad_custom  = GetPrivateProfileIntW(L"Controller", L"Custom", 0, ini.c_str()) != 0;
+    g_pad_enabled = GetPrivateProfileIntW(pad_section(), L"Enabled", 1, ini.c_str()) != 0;
+    g_pad_custom  = GetPrivateProfileIntW(pad_section(), L"Custom", 0, ini.c_str()) != 0;
     for (int c = 0; c < kPadButtonCount; ++c) {
         wchar_t buf[64] = {};
-        GetPrivateProfileStringW(L"Controller", widen(kPadButtons[c].column).c_str(), widen(kPadButtons[c].stock).c_str(), buf,
+        GetPrivateProfileStringW(pad_section(), widen(kPadButtons[c].column).c_str(), widen(pad_stock(c)).c_str(), buf,
                                  64, ini.c_str());
         std::string text;
         for (const wchar_t* ch = buf; *ch; ++ch) text += *ch < 128 ? static_cast<char>(*ch) : '?';
         const char* name = pad_action_name(text);
         if (!name) {
-            g_api->log(g_mod, ("unknown action in [Controller]: " + std::string(kPadButtons[c].column) + "=" + text).c_str());
+            g_api->log(g_mod, (std::string(g_ff ? "unknown action in [Controller FF]: " : "unknown action in [Controller]: ") + std::string(kPadButtons[c].column) + "=" + text).c_str());
             name = "";
         }
         g_pad_action[c] = name;
@@ -773,7 +878,7 @@ int pad_row_value(int c, const std::string& action) {
 
 void set_pad_button(int c, const std::string& action) {   // g_pad_mx held
     g_pad_action[c] = action;
-    WritePrivateProfileStringW(L"Controller", widen(kPadButtons[c].column).c_str(), action.empty() ? L"None" : widen(action).c_str(),
+    WritePrivateProfileStringW(pad_section(), widen(kPadButtons[c].column).c_str(), action.empty() ? L"None" : widen(action).c_str(),
                                g_ini.c_str());
 }
 
@@ -791,9 +896,9 @@ const std::array<std::string, kPadButtonCount>* g_pad_from = nullptr;   // g_pad
 // they're the game's too, so turning it on changes nothing until a button is. (g_pad_mx held.)
 void pad_custom_on(bool from_game) {
     g_pad_custom = true;
-    WritePrivateProfileStringW(L"Controller", L"Custom", L"1", g_ini.c_str());
+    WritePrivateProfileStringW(pad_section(), L"Custom", L"1", g_ini.c_str());
     bool stock = true;
-    for (int c = 0; c < kPadButtonCount; ++c) stock = stock && !_stricmp(g_pad_action[c].c_str(), kPadButtons[c].stock);
+    for (int c = 0; c < kPadButtonCount; ++c) stock = stock && !_stricmp(g_pad_action[c].c_str(), pad_stock(c));
     const auto* start = g_pad_from ? g_pad_from : (g_game_layout_seen ? &g_game_layout : nullptr);
     if ((from_game || stock) && start) {
         for (int c = 0; c < kPadButtonCount; ++c)
@@ -812,7 +917,7 @@ void pad_row_changed(void*, const char* key, int value) {
             pad_custom_on(false);
         } else if (!value && g_pad_custom) {
             g_pad_custom = false;
-            WritePrivateProfileStringW(L"Controller", L"Custom", L"0", g_ini.c_str());
+            WritePrivateProfileStringW(pad_section(), L"Custom", L"0", g_ini.c_str());
             g_api->log(g_mod, "custom controller layout off");
         }
         g_pad_apply = true;
@@ -832,7 +937,7 @@ void pad_row_changed(void*, const char* key, int value) {
 // The rows themselves go on the game's Settings > Controls page (see "The controller rows").
 // FH2Controls or CustomBindings is installed: it sets the controller's layout, and we don't.
 bool other_layout_mod() {
-    const std::wstring mods = std::wstring(g_api->azimuth_dir) + L"\\fh2-mods\\";
+    const std::wstring mods = mods_dir() + L"";
     for (const wchar_t* other : {L"FH2Controls.dll", L"CustomBindings.dll"})
         if (GetFileAttributesW((mods + other).c_str()) != INVALID_FILE_ATTRIBUTES) return true;
     return false;
@@ -847,6 +952,7 @@ void set_up_controller_rows() {
     std::lock_guard<std::mutex> lock(g_pad_mx);
     for (int c = 0; c < kPadButtonCount; ++c) {
         for (const PadAction& a : kPadActions) {
+            if (!g_ff && !std::strcmp(a.name, "Nitrous")) continue;
             g_pad_choices[c].push_back(a.name);
             g_pad_labels[c].push_back(lang::tr(a.label));
         }
@@ -928,17 +1034,18 @@ void add_keyboard_rows() {
     preset.on_change    = keyboard_row_changed;
     add_row(preset);
     static std::string keys[kActionCount];
-    const bool nitro = GetFileAttributesW((std::wstring(g_api->azimuth_dir) + L"\\fh2-mods\\FnFNitro.dll").c_str()) !=
+    const bool nitro = GetFileAttributesW((mods_dir() + L"FnFNitro.dll").c_str()) !=
                        INVALID_FILE_ATTRIBUTES;
-    const bool horn = GetFileAttributesW((std::wstring(g_api->azimuth_dir) + L"\\fh2-mods\\HonkHonk.dll").c_str()) !=
+    const bool horn = GetFileAttributesW((mods_dir() + L"HonkHonk.dll").c_str()) !=
                       INVALID_FILE_ATTRIBUTES;
-    const bool anna = GetFileAttributesW((std::wstring(g_api->azimuth_dir) + L"\\fh2-mods\\FH2ANNA.dll").c_str()) !=
+    const bool anna = GetFileAttributesW((mods_dir() + L"FH2ANNA.dll").c_str()) !=
                       INVALID_FILE_ATTRIBUTES;
-    const bool drone = anna && GetFileAttributesW((std::wstring(g_api->azimuth_dir) + L"\\fh2-mods\\ANNADroneMode.dll").c_str()) !=
+    const bool drone = anna && GetFileAttributesW((mods_dir() + L"ANNADroneMode.dll").c_str()) !=
                                    INVALID_FILE_ATTRIBUTES;
     for (int i = 0; i < kActionCount; ++i) {
         const Action& a = kActions[i];
-        if (!std::strcmp(a.name, "Nitro") && !nitro) continue;
+        if (!std::strcmp(a.name, "Nitro") && !nitro && !g_ff) continue;   // Fast & Furious's own nitrous needs no mod
+        if (is_stick_action(a.name) && !g_ff) continue;                      // its garage's
         if (!std::strcmp(a.name, "Horn") && !horn) continue;
         if (a.extra && !g_extra_options) continue;
         if (is_anna_action(a.name) && !anna) continue;
@@ -960,7 +1067,7 @@ void add_keyboard_rows() {
         FH2Setting s{};
         s.size         = sizeof s;
         s.key          = keys[i].c_str();
-        s.label        = lang::tr(a.label);   // tr()'s own text, as it is: it follows the game's language
+        s.label        = lang::tr(action_label(i));   // tr()'s own text, as it is: it follows the game's language
         s.description  = lang::tr(is_drone_action(a.name)
                              ? "ANNA Drone Mode's key while flying the drone. While it flies only its keys (and the radio's) count, so it can be a driving or menu key too."
                          : !std::strcmp(a.name, "AnnaCinematic")
@@ -1228,12 +1335,12 @@ void* type_of(uint8_t* obj) {
     return t;
 }
 
-bool is(void* type, uintptr_t base_rva) { return type && game<IsTypeFn>(RVA_IS_TYPE)(type, g_base + base_rva); }
+bool is(void* type, uintptr_t base_rva) { return type && game<IsTypeFn>(RVA_IS_TYPE)(type, g_base + rv(base_rva)); }
 
 const char* rtti_name(const void* obj) {
     auto* vt  = *reinterpret_cast<uint8_t* const*>(obj);
     auto* col = *reinterpret_cast<uint8_t* const*>(vt - 8);
-    if (col < g_base || col >= g_base + 0x3A18000) return "?";
+    if (col < g_base || col >= g_base + ff<uintptr_t>(0x3A18000, 0x3A89000)) return "?";
     return reinterpret_cast<const char*>(g_base + at<uint32_t>(col, 12) + 0x10);
 }
 
@@ -1298,7 +1405,7 @@ template <class F> F vfn(void* obj, uintptr_t off) { return *reinterpret_cast<F*
 // The cursor in the UI's own pixels (the render size, which the window may stretch).
 bool cursor_ui(float pt[2]) {
     HWND h       = g_hwnd.load();
-    uint8_t* app = at<uint8_t*>(g_base, RVA_APPLICATION);
+    uint8_t* app = at<uint8_t*>(g_base, rv(RVA_APPLICATION));
     if (!h || !app) return false;
     RECT r{};
     GetClientRect(h, &r);
@@ -1312,9 +1419,9 @@ bool cursor_ui(float pt[2]) {
 
 float opacity(uint8_t* v) {
     if (!((at<uint32_t>(v, VISUAL_FLAGS) >> 3) & 1)) return 1.f;
-    uint8_t* boxed = at<uint8_t*>(g_base, RVA_OPACITY_DEFAULT);
-    if (at<uint8_t>(g_base, RVA_OPACITY_STORED)) {
-        uint8_t* o = game<GetValueFn>(RVA_GET_VALUE)(v, at<int>(g_base, RVA_OPACITY_STORED + 4));
+    uint8_t* boxed = at<uint8_t*>(g_base, rv(RVA_OPACITY_DEFAULT));
+    if (at<uint8_t>(g_base, rv(RVA_OPACITY_STORED))) {
+        uint8_t* o = game<GetValueFn>(RVA_GET_VALUE)(v, at<int>(g_base, rv(RVA_OPACITY_STORED) + 4));
         if (o && o != game<UnsetFn>(RVA_UNSET_VALUE)()) boxed = o;
     }
     return boxed ? at<float>(boxed, 0x28) : 1.f;
@@ -1365,7 +1472,7 @@ float ui_width();
 
 // The bottom edge of the nearest tilted ancestor of `v`, in root pixels; false if none.
 bool tilt_pivot(uint8_t* v, uint8_t* root, float* bottom) {
-    void* dp = at<void*>(g_base, RVA_ZPANEL_TRANSFORM_DP);
+    void* dp = at<void*>(g_base, rv(RVA_ZPANEL_TRANSFORM_DP));
     if (!dp) return false;
     uint8_t* unset = game<UnsetFn>(RVA_UNSET_VALUE)();
     for (uint8_t* e = v; e && e != root; e = at<uint8_t*>(e, VISUAL_PARENT)) {
@@ -1583,7 +1690,9 @@ bool driving(void* input, int context, int control) {
 constexpr uintptr_t RVA_INPUT_UPDATE = 0x1075490;
 constexpr uintptr_t RVA_INPUTS       = 0x365D7C8;   // the players' inputs, 0x1300 apart from +0x10
 constexpr uintptr_t INPUTS_DEVICE    = 0x70;        // in each: its pad, or null
-constexpr uintptr_t INPUTS_CURRENT   = 0xAB28;      // the current player's (one of them)
+// the current player's (one of them); each player's input is 0x1300 bytes in FH2, 0x1480 in Fast & Furious
+#define INPUTS_CURRENT ff<uintptr_t>(0xAB28, 0xB8A8)
+#define INPUT_STRIDE ff<uintptr_t>(0x1300, 0x1480)
 constexpr uintptr_t INPUT_CONNECTED  = 0x4;    // bool: its pad is there
 constexpr uintptr_t INPUT_BUTTONS    = 0x78;
 // A pad's state is at +0x70 (this frame) and +0x128 (the last, for what was just pressed):
@@ -1665,7 +1774,7 @@ void load_extra_bindings() {
         g_extra_bits[i] = xbox_bits(text);
         if (!g_extra_bits[i])
             g_api->log(g_mod, (std::string("Extra Options' ") + kActions[i].extra + "Xbox is \"" + text +
-                               "\", which isn't pad buttons: the " + kActions[i].label + " key does nothing")
+                               "\", which isn't pad buttons: the " + std::string(action_label(i)) + " key does nothing")
                                   .c_str());
     }
 }
@@ -1768,10 +1877,13 @@ uint64_t anna_pad_bits() {
 }
 
 // The pad's buttons the keys (and a help bar click) hold.
+bool sticks_off();
+
 uint64_t keys_pad_bits() {
     uint64_t bits = anna_pad_bits();
+    const bool no_stick = sticks_off();
     for (int i = 0; i < kActionCount; ++i)
-        if (kActions[i].pad && g_held[i].load()) bits |= kActions[i].pad;
+        if (kActions[i].pad && g_held[i].load() && !(no_stick && is_stick_action(kActions[i].name))) bits |= kActions[i].pad;
     if (const uint64_t click = g_click_bits.load()) {
         if (static_cast<LONG>(g_click_until.load() - GetTickCount()) > 0) bits |= click;
         else g_click_bits = 0;
@@ -1863,9 +1975,9 @@ const uint32_t* car_lock_tag() {
         static const uint8_t load[] = {0x44, 0x8B, 0x05};                        // mov r8d, [rip+disp32]
         static const uint8_t mask[] = {0xBA, 0xC0, 0x00, 0x00, 0x00};            // mov edx, 0xC0
         static const uint8_t bound[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57};
-        const uint8_t* p = g_base + RVA_CAR_LOCK_TAG_LOAD;
-        if (std::memcmp(p, load, sizeof load) || std::memcmp(p + 7, mask, sizeof mask) ||
-            std::memcmp(g_base + RVA_BOUND_BUTTON, bound, sizeof bound)) {
+        const uint8_t* p = g_base + rv(RVA_CAR_LOCK_TAG_LOAD);
+        if (code_differs(p, load, sizeof load) || code_differs(p + 7, mask, sizeof mask) ||
+            code_differs(g_base + rv(RVA_BOUND_BUTTON), bound, sizeof bound)) {
             logf("the story's car lock isn't as expected: its prompts stay on a controller's button");
             return nullptr;
         }
@@ -1921,7 +2033,7 @@ uintptr_t input_update(void* inputs, float dt) {
     uint64_t bits = keys_pad_bits();
     // Into the input that last asked and the current player's (both handed over by the game each frame). Not a
     // kept pointer to the UI's input: the game swaps it (a restart, a replay), and the old one may be gone.
-    uint8_t* all = at<uint8_t*>(g_base, RVA_INPUTS);
+    uint8_t* all = at<uint8_t*>(g_base, rv(RVA_INPUTS));
     uint8_t* cur = all ? at<uint8_t*>(all, INPUTS_CURRENT) : nullptr;
     static bool prompt_off = false;   // the game's memory wasn't as expected once: left alone from then on
     if (g_interact_down.load() && !prompt_off) {   // a story prompt with the car held: its button (see car_locked)
@@ -1990,7 +2102,7 @@ bool dpad_pressed(void* input, int control) {
 // buttons go there, and it's connected while the keys play.
 void plugin_buttons() {
     if (!g_keyboard || !o_input_update) return;
-    uint8_t* inputs = at<uint8_t*>(g_base, RVA_INPUTS);
+    uint8_t* inputs = at<uint8_t*>(g_base, rv(RVA_INPUTS));
     uint8_t* cur    = inputs ? at<uint8_t*>(inputs, INPUTS_CURRENT) : nullptr;
     if (!cur) return;
     cur[INPUT_CONNECTED] = 1;
@@ -2218,11 +2330,11 @@ std::array<std::string, kPadButtonCount> g_column_store;   // the text, for the 
 std::array<std::string, kPadButtonCount> g_loading;        // the actions the custom layout loads
 thread_local int t_loading = 0;                            // 1: the game's layout, 2: the custom one
 thread_local bool t_keep   = false;                        // the row read is the game's layout: kept
-constexpr int kLayoutRows  = 13;                           // ControllerLayouts' rows
+#define kLayoutRows ff<int>(13, 14)                        // ControllerLayouts' rows
 
 void column_read(FH2Context* ctx, void*) {
     if (!t_loading) return;
-    const uintptr_t lo = reinterpret_cast<uintptr_t>(g_base) + RVA_COLUMN_TABLE;
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(g_base) + rv(RVA_COLUMN_TABLE);
     if (ctx->r15 < lo || ctx->r15 >= lo + 16 * kPadButtonCount || (ctx->r15 - lo) % 16) return;
     const int c = static_cast<int>((ctx->r15 - lo) / 16);
     if (t_keep)
@@ -2270,7 +2382,7 @@ void* load_layout(void* bindings, int id, uint8_t kind, void* options) {
         std::lock_guard<std::mutex> lock(g_pad_mx);
         g_game_layout_seen = true;
     }
-    if (custom) logf("controller layout: the custom one ([Controller])%s", g_map_input.load() >= 0 ? ", with Map on a button" : "");
+    if (custom) logf(g_ff ? "controller layout: the custom one ([Controller FF])%s" : "controller layout: the custom one ([Controller])%s", g_map_input.load() >= 0 ? ", with Map on a button" : "");
     else logf("controller layout: the game's layout %d", id + 1);
     return r;
 }
@@ -2278,14 +2390,14 @@ void* load_layout(void* bindings, int id, uint8_t kind, void* options) {
 // The quick map from the button with Map: where the game asks for it while you drive.
 bool pad_map_pressed(void* input, int context, int control, const void* from) {
     const int in = g_map_input.load();
-    return in >= 0 && g_map_button_ok && control == kMapControl && context == kDriving && from == g_base + RVA_MAP_ASK &&
+    return in >= 0 && g_map_button_ok && control == kMapControl && context == kDriving && from == g_base + rv(RVA_MAP_ASK) &&
            game<ContextActiveFn>(RVA_CONTEXT_ACTIVE)(input, kDriving) && game<PadButtonStateFn>(RVA_BUTTON_STATE)(input, in) == 1;
 }
 
 // The controls applied again, as Settings > Controls does: on the UI thread, a frame after a change.
 bool apply_controls_guarded() {
     __try {
-        uint8_t* owner = at<uint8_t*>(g_base, RVA_PLAYERS_OWNER);
+        uint8_t* owner = at<uint8_t*>(g_base, rv(RVA_PLAYERS_OWNER));
         uint8_t* players = owner ? at<uint8_t*>(owner, OWNER_PLAYERS) : nullptr;
         if (!players) return true;   // no one signed in yet: the layout loads when they are
         using RefFn = void (*)(void*);
@@ -2413,7 +2525,7 @@ const std::array<std::string, kPadButtonCount>* page_layout(void* page) {
     if (!page || !g_page_layout_ok) return nullptr;
     int id = -1;
     __try {
-        id = reinterpret_cast<int (*)(void*)>(g_base + RVA_PAGE_LAYOUT)(page);
+        id = reinterpret_cast<int (*)(void*)>(g_base + rv(RVA_PAGE_LAYOUT))(page);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
     }
@@ -2442,7 +2554,7 @@ int pad_native_value(int row, void* page = nullptr) {
 void** pad_native_get(void** out, NativeProperty* property, void* page) {
     const float value = static_cast<float>(pad_native_value(static_cast<int>(property - g_pad_props), page));
     *out = nullptr;
-    return reinterpret_cast<void** (*)(void**, const float*)>(g_base + RVA_PAD_BOX_FLOAT)(out, &value);
+    return reinterpret_cast<void** (*)(void**, const float*)>(g_base + rv(RVA_PAD_BOX_FLOAT))(out, &value);
 }
 
 void pad_native_set(NativeProperty* property, void* page, void* boxed) {
@@ -2465,7 +2577,7 @@ void pad_native_set(NativeProperty* property, void* page, void* boxed) {
     }
     // One row can change the others (a button makes the layout Custom; the layout row swaps every
     // button's), so the page reads them all again.
-    const auto changed = reinterpret_cast<void (*)(void*, NativeProperty*)>(g_base + RVA_PROPERTY_CHANGED);
+    const auto changed = reinterpret_cast<void (*)(void*, NativeProperty*)>(g_base + rv(RVA_PROPERTY_CHANGED));
     if (page)
         for (NativeProperty& p : g_pad_props) changed(page, &p);
 }
@@ -2473,7 +2585,7 @@ void pad_native_set(NativeProperty* property, void* page, void* boxed) {
 void** remap_native_get(void** out, NativeProperty*, void*) {
     const float value = g_pad_enabled.load() ? 1.0f : 0.0f;
     *out = nullptr;
-    return reinterpret_cast<void** (*)(void**, const float*)>(g_base + RVA_PAD_BOX_FLOAT)(out, &value);
+    return reinterpret_cast<void** (*)(void**, const float*)>(g_base + rv(RVA_PAD_BOX_FLOAT))(out, &value);
 }
 
 // Off: the game's layout at once (load_layout lets it through), the other rows greyed out showing it. On: the
@@ -2486,12 +2598,12 @@ void remap_native_set(NativeProperty*, void* page, void* boxed) {
     const bool on = f >= 0.5f;
     if (on == g_pad_enabled.load()) return;   // the page telling us what we told it
     g_pad_enabled = on;
-    WritePrivateProfileStringW(L"Controller", L"Enabled", on ? L"1" : L"0", g_ini.c_str());
+    WritePrivateProfileStringW(pad_section(), L"Enabled", on ? L"1" : L"0", g_ini.c_str());
     g_api->log(g_mod, on ? "controller remapping on" : "controller remapping off: the game's layouts as they are");
     g_pad_apply = true;
     // the other rows grey out (or back) and show the layout that's in use now, as does the diagram
     if (!page) return;
-    const auto changed = reinterpret_cast<void (*)(void*, NativeProperty*)>(g_base + RVA_PROPERTY_CHANGED);
+    const auto changed = reinterpret_cast<void (*)(void*, NativeProperty*)>(g_base + rv(RVA_PROPERTY_CHANGED));
     changed(page, &g_remap_prop);
     for (NativeProperty& p : g_pad_props) changed(page, &p);
 }
@@ -2774,7 +2886,7 @@ using SetLayoutFn = void (*)(void*, int);
 SetLayoutFn o_set_layout = nullptr;
 void d_set_layout(void* page, int value) {
     o_set_layout(page, value);
-    const auto changed = reinterpret_cast<void (*)(void*, NativeProperty*)>(g_base + RVA_PROPERTY_CHANGED);
+    const auto changed = reinterpret_cast<void (*)(void*, NativeProperty*)>(g_base + rv(RVA_PROPERTY_CHANGED));
     __try {
         for (int r = 1; r < kPadRowCount; ++r) changed(page, &g_pad_props[r]);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -2784,14 +2896,14 @@ void d_set_layout(void* page, int value) {
 void hook_page_layout() {
     static const uint8_t get_bytes[] = {0x53, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE};   // after push rbx
     static const uint8_t set_bytes[] = {0x48, 0x8B, 0xC4, 0x57, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0x48, 0xC7, 0x40, 0xA8, 0xFE};
-    if (std::memcmp(g_base + RVA_PAGE_LAYOUT + 1, get_bytes, sizeof get_bytes) || g_base[RVA_PAGE_LAYOUT] != 0x40 ||
-        std::memcmp(g_base + RVA_PAGE_SET_LAYOUT, set_bytes, sizeof set_bytes)) {
+    if (code_differs(g_base + rv(RVA_PAGE_LAYOUT) + 1, get_bytes, sizeof get_bytes) || g_base[rv(RVA_PAGE_LAYOUT)] != 0x40 ||
+        code_differs(g_base + rv(RVA_PAGE_SET_LAYOUT), set_bytes, sizeof set_bytes)) {
         logf("the Controls page's Layout row isn't as expected: the rows follow it once it's accepted");
         return;
     }
     read_game_layouts();
     if (g_layouts.empty()) return;
-    FH2Hook* h = g_api->hook_function(g_mod, "Controls page: set Layout (the controller rows follow it)", g_base + RVA_PAGE_SET_LAYOUT,
+    FH2Hook* h = g_api->hook_function(g_mod, "Controls page: set Layout (the controller rows follow it)", g_base + rv(RVA_PAGE_SET_LAYOUT),
                                       reinterpret_cast<void*>(&d_set_layout), reinterpret_cast<void**>(&o_set_layout));
     g_page_layout_ok = h && g_api->enable_hooks(g_mod, h) == 1;
 }
@@ -2806,21 +2918,21 @@ bool add_controls_page_rows() {
     static const uint8_t box_bytes[]      = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xD9, 0xC7, 0x44, 0x24};
     static const uint8_t changed_bytes[]  = {0x40, 0x57, 0x48, 0x83, 0xEC, 0x60, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE};
     int32_t type_disp = 0, call_disp = 0;
-    std::memcpy(&type_disp, g_base + RVA_CONTROLS_REGISTER + 3, 4);
-    std::memcpy(&call_disp, g_base + RVA_CONTROLS_REGISTER + 8, 4);
-    if (std::memcmp(g_base + RVA_CONTROLS_TYPE_INIT, init_bytes, sizeof init_bytes) ||
-        std::memcmp(g_base + RVA_REGISTER_PROPERTY, register_bytes, sizeof register_bytes) ||
-        std::memcmp(g_base + RVA_FLOAT_PROPERTY, float_bytes, sizeof float_bytes) ||
-        std::memcmp(g_base + RVA_PAD_OBJECT_INIT, object_bytes, sizeof object_bytes) ||
-        std::memcmp(g_base + RVA_PAD_BOX_FLOAT, box_bytes, sizeof box_bytes) ||
-        std::memcmp(g_base + RVA_PROPERTY_CHANGED, changed_bytes, sizeof changed_bytes) ||
-        std::memcmp(g_base + RVA_CONTROLS_REGISTER, "\x48\x8D\x0D", 3) || g_base[RVA_CONTROLS_REGISTER + 7] != 0xE8 ||
-        RVA_CONTROLS_REGISTER + 7 + type_disp != RVA_CONTROLS_TYPE || RVA_CONTROLS_REGISTER + 12 + call_disp != RVA_REGISTER_PROPERTY) {
+    std::memcpy(&type_disp, g_base + rv(RVA_CONTROLS_REGISTER) + 3, 4);
+    std::memcpy(&call_disp, g_base + rv(RVA_CONTROLS_REGISTER) + 8, 4);
+    if (code_differs(g_base + rv(RVA_CONTROLS_TYPE_INIT), init_bytes, sizeof init_bytes) ||
+        code_differs(g_base + rv(RVA_REGISTER_PROPERTY), register_bytes, sizeof register_bytes) ||
+        code_differs(g_base + rv(RVA_FLOAT_PROPERTY), float_bytes, sizeof float_bytes) ||
+        code_differs(g_base + rv(RVA_PAD_OBJECT_INIT), object_bytes, sizeof object_bytes) ||
+        code_differs(g_base + rv(RVA_PAD_BOX_FLOAT), box_bytes, sizeof box_bytes) ||
+        code_differs(g_base + rv(RVA_PROPERTY_CHANGED), changed_bytes, sizeof changed_bytes) ||
+        code_differs(g_base + rv(RVA_CONTROLS_REGISTER), "\x48\x8D\x0D", 3) || g_base[rv(RVA_CONTROLS_REGISTER) + 7] != 0xE8 ||
+        rv(RVA_CONTROLS_REGISTER) + 7 + type_disp != rv(RVA_CONTROLS_TYPE) || rv(RVA_CONTROLS_REGISTER) + 12 + call_disp != rv(RVA_REGISTER_PROPERTY)) {
         logf("the game's Controls page isn't as expected: no controller rows on it");
         return false;
     }
-    reinterpret_cast<void (*)()>(g_base + RVA_CONTROLS_TYPE_INIT)();   // the type, with the game's own properties (once: it's guarded)
-    const NativeProperty* model = reinterpret_cast<NativeProperty* (*)()>(g_base + RVA_FLOAT_PROPERTY)();
+    reinterpret_cast<void (*)()>(g_base + rv(RVA_CONTROLS_TYPE_INIT))();   // the type, with the game's own properties (once: it's guarded)
+    const NativeProperty* model = reinterpret_cast<NativeProperty* (*)()>(g_base + rv(RVA_FLOAT_PROPERTY))();
     if (!model || !model->vtable) {
         logf("no float property to copy: no controller rows on the Controls page");
         return false;
@@ -2829,23 +2941,23 @@ bool add_controls_page_rows() {
     for (int r = 1; r < kPadRowCount; ++r) g_pad_prop_names[r] = std::string("FH2Mouse_Pad_") + kPadButtons[kPadRowOrder[r - 1]].column;
     for (int r = 0; r < kPadRowCount; ++r) {
         NativeProperty& p = g_pad_props[r];
-        reinterpret_cast<void (*)(void*)>(g_base + RVA_PAD_OBJECT_INIT)(&p);
+        reinterpret_cast<void (*)(void*)>(g_base + rv(RVA_PAD_OBJECT_INIT))(&p);
         p.vtable = model->vtable;
         std::memcpy(reinterpret_cast<uint8_t*>(&p) + 0x28, reinterpret_cast<const uint8_t*>(model) + 0x28, 0x30);
         p.name   = g_pad_prop_names[r].c_str();
         p.getter = reinterpret_cast<void*>(&pad_native_get);
         p.setter = reinterpret_cast<void*>(&pad_native_set);
         g_pad_links[r].property = &p;
-        reinterpret_cast<void (*)(void*, PropertyLink*)>(g_base + RVA_REGISTER_PROPERTY)(g_base + RVA_CONTROLS_TYPE, &g_pad_links[r]);
+        reinterpret_cast<void (*)(void*, PropertyLink*)>(g_base + rv(RVA_REGISTER_PROPERTY))(g_base + rv(RVA_CONTROLS_TYPE), &g_pad_links[r]);
     }
-    reinterpret_cast<void (*)(void*)>(g_base + RVA_PAD_OBJECT_INIT)(&g_remap_prop);
+    reinterpret_cast<void (*)(void*)>(g_base + rv(RVA_PAD_OBJECT_INIT))(&g_remap_prop);
     g_remap_prop.vtable = model->vtable;
     std::memcpy(reinterpret_cast<uint8_t*>(&g_remap_prop) + 0x28, reinterpret_cast<const uint8_t*>(model) + 0x28, 0x30);
     g_remap_prop.name     = "FH2Mouse_PadRemap";
     g_remap_prop.getter   = reinterpret_cast<void*>(&remap_native_get);
     g_remap_prop.setter   = reinterpret_cast<void*>(&remap_native_set);
     g_remap_link.property = &g_remap_prop;
-    reinterpret_cast<void (*)(void*, PropertyLink*)>(g_base + RVA_REGISTER_PROPERTY)(g_base + RVA_CONTROLS_TYPE, &g_remap_link);
+    reinterpret_cast<void (*)(void*, PropertyLink*)>(g_base + rv(RVA_REGISTER_PROPERTY))(g_base + rv(RVA_CONTROLS_TYPE), &g_remap_link);
     return true;
 }
 
@@ -2856,18 +2968,18 @@ void hook_pad_layout() {
     static const uint8_t column_bytes[] = {0x48, 0xC7, 0x45, 0xCF, 0x0F, 0x00, 0x00, 0x00, 0x48, 0xC7, 0x45, 0xC7, 0x00, 0x00, 0x00, 0x00};
     static const uint8_t apply_bytes[]  = {0x48, 0x8B, 0xC4, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57};
     static const uint8_t player_bytes[] = {0x40, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE};
-    if (std::memcmp(g_base + RVA_LOAD_LAYOUT + 5, load_tail, sizeof load_tail) ||
-        std::memcmp(g_base + RVA_COLUMN_READ, column_bytes, sizeof column_bytes) ||
-        std::memcmp(g_base + RVA_APPLY_CONTROLS, apply_bytes, sizeof apply_bytes) ||
-        std::memcmp(g_base + RVA_PLAYER_ONE, player_bytes, sizeof player_bytes) ||
-        std::memcmp(g_base + RVA_PLAYER_TWO, player_bytes, sizeof player_bytes)) {
+    if (code_differs(g_base + rv(RVA_LOAD_LAYOUT) + 5, load_tail, sizeof load_tail) ||
+        code_differs(g_base + rv(RVA_COLUMN_READ), column_bytes, sizeof column_bytes) ||
+        code_differs(g_base + rv(RVA_APPLY_CONTROLS), apply_bytes, sizeof apply_bytes) ||
+        code_differs(g_base + rv(RVA_PLAYER_ONE), player_bytes, sizeof player_bytes) ||
+        code_differs(g_base + rv(RVA_PLAYER_TWO), player_bytes, sizeof player_bytes)) {
         logf("the game's controller layout code isn't as expected: the controller rows do nothing");
         return;
     }
     FH2Hook* hooks[] = {
-        g_api->hook_function(g_mod, "LoadLayout (the custom controller layout)", g_base + RVA_LOAD_LAYOUT,
+        g_api->hook_function(g_mod, "LoadLayout (the custom controller layout)", g_base + rv(RVA_LOAD_LAYOUT),
                              reinterpret_cast<void*>(&load_layout), reinterpret_cast<void**>(&o_load_layout)),
-        g_api->hook_instruction(g_mod, "LoadLayout: a column's text (the custom controller layout)", g_base + RVA_COLUMN_READ,
+        g_api->hook_instruction(g_mod, "LoadLayout: a column's text (the custom controller layout)", g_base + rv(RVA_COLUMN_READ),
                                 column_read, nullptr),
     };
     bool made = hooks[0] && hooks[1];
@@ -2882,14 +2994,16 @@ void hook_pad_layout() {
     g_pad_hooked = true;
     static const uint8_t state_bytes[] = {0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x63, 0xF2};
     static const uint8_t ask_bytes[]   = {0x84, 0xC0, 0x74, 0x0F, 0x48, 0x8D, 0x97, 0x18, 0x01, 0x00, 0x00};
-    g_map_button_ok = o_was_pressed && !std::memcmp(g_base + RVA_BUTTON_STATE, state_bytes, sizeof state_bytes) &&
-                      !std::memcmp(g_base + RVA_MAP_ASK, ask_bytes, sizeof ask_bytes);
+    g_map_button_ok = o_was_pressed && !code_differs(g_base + rv(RVA_BUTTON_STATE), state_bytes, sizeof state_bytes) &&
+                      !code_differs(g_base + rv(RVA_MAP_ASK), ask_bytes, sizeof ask_bytes);
     logf("custom controller layout ready (%s)%s", g_pad_custom ? "on" : "off",
          g_map_button_ok ? "" : "; the map's code isn't as expected: Map on a button does nothing");
     g_pad_native_wanted = true;
     hook_page_layout();
 }
 
+extern int g_nitro_action;
+constexpr int kFfNitrous = 26;   // Fast & Furious's nitrous control (it asks WasPressed(input, 0, 26) each frame)
 bool was_pressed(void* input, int context, int control, uint8_t a) {
     g_player = static_cast<uint8_t*>(input);
     if (o_was_pressed(input, context, control, a)) {
@@ -2905,6 +3019,10 @@ bool was_pressed(void* input, int context, int control, uint8_t a) {
         return true;
     }
     if (pad_map_pressed(input, context, control, RETURN_ADDRESS())) return true;
+    // Fast & Furious's nitrous (driving control 26) is on while the Nitro key is held
+    if (g_ff && context == kDriving && control == kFfNitrous && g_keyboard && g_nitro_action >= 0 && g_held[g_nitro_action].load() &&
+        !g_in_menu.load())
+        return true;
     if (key_pressed(input, context, control, RETURN_ADDRESS())) return true;
     if (context != 7) return false;
     if (g_keyboard && dpad_pressed(input, control)) return true;
@@ -2936,7 +3054,7 @@ void press_frame() {
 bool press_pad(int key, bool hold = false) {
     if (!o_was_pressed || g_press_phase.load()) return false;
     for (int i = 0; i < 24; ++i) {
-        const uint8_t* e = g_base + RVA_PAD_KEYS + 12 * i;
+        const uint8_t* e = g_base + rv(RVA_PAD_KEYS) + 12 * i;
         if (at<int>(e, 8) != key) continue;
         g_press_ctl     = at<int>(e, 0);
         g_release_ctl   = at<int>(e, 4);
@@ -2953,7 +3071,7 @@ bool press_pad(int key, bool hold = false) {
 
 // Its ControllerButtonType, or -1.
 int help_button_type(uint8_t* el) {
-    void* dp = at<void*>(g_base, RVA_HELP_BUTTON_DP);
+    void* dp = at<void*>(g_base, rv(RVA_HELP_BUTTON_DP));
     if (!dp) return -1;
     uint8_t* boxed = nullptr;
     game<DpGetValueFn>(RVA_DP_GET_VALUE)(el, &boxed, dp);
@@ -3079,6 +3197,10 @@ std::wstring key_label(int vk) {
     if (GetKeyNameTextW(static_cast<LONG>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) << 16), name, 32) > 0) return name;
     return L"?";
 }
+
+// Two keys on one picture ("A/D", the stick keys'), as their keys are when the game starts.
+std::string key_file(int vk);
+std::string pair_file(int a, int b) { return key_file(a) + "_" + key_file(b).substr(4); }
 
 int arrow_of(int vk) {
     switch (vk) {
@@ -3344,6 +3466,8 @@ void write_key(const std::string& name, const std::string& key, const uint8_t* g
 
 // Every key an action can be given on the Mods page, and those the ini gives them: the pictures
 // the game will load (it doesn't see files that come later), written before it starts.
+int first_key(const char* action);
+
 void write_key_icons() {
     std::vector<int> vks;   // FH2 ANNA's among them: its HUD shows its keys (FH2MouseKeys/Key_43...)
     for (const char* c : kKeyChoices)
@@ -3372,6 +3496,14 @@ void write_key_icons() {
     std::fill(glyph.begin(), glyph.end(), 0);
     draw_art(*kKeyArrows[2], glyph.data(), 0.62f, -24, 0), draw_art(*kKeyArrows[3], glyph.data(), 0.62f, 24, 0);
     write_key("Key_LeftRight", "LeftRight", glyph.data());
+    if (g_ff) {   // the garage's left stick: its two keys, unless they're the arrows (Key_LeftRight)
+        const int a = first_key("StickLeft"), b = first_key("StickRight");
+        if (a && b && arrow_of(a) < 0 && arrow_of(b) < 0) {
+            std::fill(glyph.begin(), glyph.end(), 0);
+            if (draw_label(key_label(a) + L"/" + key_label(b), glyph.data()))
+                write_key(pair_file(a, b), key_name(a) + key_name(b), glyph.data());
+        }
+    }
     logf("key icons: %d pictures, %d of them from FH2Mouse\\KeyIcons", static_cast<int>(g_key_files.size()), g_custom_keys);
 }
 
@@ -3399,6 +3531,8 @@ std::string key_picture(const std::wstring& button, bool driving) {
         {L"LT", {"ButtonLT"}, {}},
         {L"RT", {"ButtonRT"}, {}},
         {L"L3", {"ButtonLS"}, {}},
+        {L"LeftThumb", {"StickLeft", "StickRight"}, {}},             // Fast & Furious's garage: "(LS) Change Car"
+        {L"LeftThumb_LeftRight", {"StickLeft", "StickRight"}, {}},
         {L"R3", {"ButtonRS"}, {}},
         {L"LB", {"PreviousTab"}, {}},
         {L"RB", {"NextTab"}, {}},
@@ -3409,9 +3543,11 @@ std::string key_picture(const std::wstring& button, bool driving) {
         {L"DPadUpDown", {"Up", "Down"}, {}},
         {L"DPadLeftRight", {"Left", "Right"}, {"RadioPrevious", "RadioNext"}},
     };
+    // Fast & Furious's HUD: "Hold (LB) to use nitrous", its LB the Nitro key's.
+    static const char* const ff_nitro[2] = {"Nitro"};
     for (const auto& b : buttons) {
         if (button != b.button) continue;
-        const char* const* actions = driving ? b.driving : b.menu;
+        const char* const* actions = driving ? (g_ff && button == L"LB" ? ff_nitro : b.driving) : b.menu;
         const int vk = first_key(actions[0]);
         if (!vk) return {};
         std::string name = key_file(vk);
@@ -3419,6 +3555,8 @@ std::string key_picture(const std::wstring& button, bool driving) {
             const int other = first_key(actions[1]);
             if (vk == VK_UP && other == VK_DOWN) name = "Key_UpDown";
             else if (vk == VK_LEFT && other == VK_RIGHT) name = "Key_LeftRight";
+            else if (other && std::find(g_key_files.begin(), g_key_files.end(), pair_file(vk, other)) != g_key_files.end())
+                name = pair_file(vk, other);
         }
         return std::find(g_key_files.begin(), g_key_files.end(), name) != g_key_files.end() ? name : std::string();
     }
@@ -3434,7 +3572,7 @@ uint8_t* key_image(const std::string& file) {
     auto* text = new uint8_t[0x80]();
     game<AvuiStringFn>(RVA_AVUI_STRING)(text, uri.c_str(), -1);
     InterlockedIncrement(reinterpret_cast<volatile LONG*>(text + 0x10));   // ours: never freed
-    void* converter = g_base + RVA_BITMAP_CONVERTER;   // an object, as far as it can tell: its vtable
+    void* converter = g_base + rv(RVA_BITMAP_CONVERTER);   // an object, as far as it can tell: its vtable
     uint8_t* image  = nullptr;
     vfn<ConvertFromFn>(&converter, 8)(&converter, &image, nullptr, text);
     if (g_cfg.debug) logf("key icon %s: %s", file.c_str(), image ? rtti_name(image) : "not made");
@@ -3491,8 +3629,8 @@ using BoxFloatFn = void** (*)(uint8_t** out, const float* v);
 bool g_widths_ok = false;   // the above are as expected
 
 void set_icon_width(uint8_t* control, float aspect) {
-    void* width_dp = at<void*>(g_base, RVA_WIDTH_DP);
-    void* height_dp = at<void*>(g_base, RVA_HEIGHT_DP);
+    void* width_dp = at<void*>(g_base, rv(RVA_WIDTH_DP));
+    void* height_dp = at<void*>(g_base, rv(RVA_HEIGHT_DP));
     if (!g_widths_ok || !width_dp || !height_dp) return;
     for (uintptr_t off : {HELP_ICON, HELP_ICON_SHADOW}) {
         uint8_t* icon = at<uint8_t*>(control, off);
@@ -3543,7 +3681,7 @@ struct SharedIcon {
 std::vector<SharedIcon> g_shared_icons;   // UI thread only
 
 uint8_t* uri_of(uint8_t* image) {
-    void* dp = at<void*>(g_base, RVA_URI_SOURCE_DP);
+    void* dp = at<void*>(g_base, rv(RVA_URI_SOURCE_DP));
     uint8_t* boxed = nullptr;
     if (dp && image) game<DpGetValueFn>(RVA_DP_GET_VALUE)(image, &boxed, dp);
     if (boxed && boxed == game<UnsetFn>(RVA_UNSET_VALUE)()) release(boxed), boxed = nullptr;
@@ -3582,7 +3720,7 @@ bool swap_shared_icons() {
         uint8_t* root = active_window();
         if (!root || !(found = find_shared_icons(root))) return false;
     }
-    void* dp = at<void*>(g_base, RVA_URI_SOURCE_DP);
+    void* dp = at<void*>(g_base, rv(RVA_URI_SOURCE_DP));
     static std::vector<std::pair<std::string, uint8_t*>> uris;   // our pictures' Uris, kept
     for (const SharedIcon& s : g_shared_icons) {
         uint8_t* uri = s.pad_uri;
@@ -3679,7 +3817,7 @@ void anna_icons_frame(bool stale) {
         stale = true;
     }
     if (!stale) return;
-    void* dp = at<void*>(g_base, RVA_URI_SOURCE_DP);
+    void* dp = at<void*>(g_base, rv(RVA_URI_SOURCE_DP));
     static std::vector<std::pair<std::string, uint8_t*>> uris;   // our pictures' Uris, kept
     for (const AnnaIcon& s : g_anna_icons) {
         if (!s.image) continue;
@@ -3813,38 +3951,151 @@ void icons_frame() {
     refresh_activate_buttons();
 }
 
+// The HUD's press prompts (HUDPressButtonComponent, HUDPressButtonControl): "Press (Menu) to open the map", "Press
+// (DPadRight) to change the radio station", and Fast & Furious's "Hold (LB) to use nitrous". The game shows one with
+// Show(component, player, control, type, ...) (0x7871A0), which sets the prompt's ButtonTexture with
+// SetButtonTexture(model, texture) (0x7936A0) to the picture of the button the control is on, one of a table's
+// (0x34C3430: entries of 0x18 bytes, {id, texture, silhouette}, for kPressButtons in this order). Both are hooked:
+// in a prompt for a control, the picture is the key that control's driving action is on; set from anywhere else
+// (FH2 ANNA's own prompts, made from the same table: its cinematic camera's button and D-pad down), ANNA's keys for
+// those; otherwise the key that presses the button while driving.
+constexpr uintptr_t RVA_PRESS_SHOW         = 0x7871A0;
+constexpr uintptr_t RVA_SET_BUTTON_TEXTURE = 0x7936A0;
+constexpr uintptr_t RVA_PRESS_TEXTURES     = 0x34C3430;
+const wchar_t* const kPressButtons[] = {L"A", L"B", L"X", L"Y", L"Menu", L"View", L"LB", L"RB", L"LT", L"RT", L"L3", L"R3",
+                                        L"LeftThumb", L"LeftThumb_Up", L"LeftThumb_Down", L"LeftThumb_Left", L"LeftThumb_Right",
+                                        L"LeftThumb_LeftRight", L"LeftThumb_UpDown", L"RightThumb", L"RightThumb_Up",
+                                        L"RightThumb_Down", L"RightThumb_Left", L"RightThumb_Right", L"RightThumb_LeftRight",
+                                        L"RightThumb_UpDown", L"DPadUp", L"DPadDown", L"DPadLeft", L"DPadRight", L"DPadUpDown",
+                                        L"DPadLeftRight"};
+constexpr int kPressButtonCount = sizeof kPressButtons / sizeof kPressButtons[0];
+constexpr int kPressDPadDown    = 27;
+using SetTextureFn = void (*)(void* model, void* texture);
+using PressShowFn  = void (*)(void* component, int player, int control, int type, int a, int b, float seconds);
+SetTextureFn o_set_button_texture = nullptr;
+PressShowFn o_press_show          = nullptr;
+thread_local int t_press_control  = -1;   // the control of the prompt the game is making, or -1
+
+void press_show(void* component, int player, int control, int type, int a, int b, float seconds) {
+    const int was    = t_press_control;
+    t_press_control  = control;
+    o_press_show(component, player, control, type, a, b, seconds);   // FH2's takes no seconds: ignored there
+    t_press_control  = was;
+}
+
+// The driving action on a game control (the controller layout's numbers), or null.
+const char* press_control_action(int control) {
+    switch (control) {
+        case 14: return "Telemetry";
+        case 22: return "Map";
+        case 23: return "RadioPrevious";
+        case 24: return "RadioNext";
+        case 26: return g_ff ? "Nitro" : nullptr;
+    }
+    for (const Action& a : kActions)
+        if (!a.menu && a.control == control && a.sign >= 0) return a.name;
+    return nullptr;
+}
+
+// The table's button that `texture` is, or -1.
+int press_button_of(void* texture) {
+    for (int i = 0; i < kPressButtonCount; ++i)
+        if (at<void*>(g_base, rv(RVA_PRESS_TEXTURES) + i * 0x18 + 8) == texture) return i;
+    return -1;
+}
+
+// The XInput bit's table button (ANNA's cinematic camera's), or -1.
+int press_button_of_bit(uint16_t bit) {
+    static const struct { uint16_t bit; int button; } bits[] = {{0x1000, 0}, {0x2000, 1}, {0x4000, 2}, {0x8000, 3}, {0x10, 4},
+                                                                {0x20, 5},   {0x100, 6},  {0x200, 7},  {0x40, 10},  {0x80, 11}};
+    for (const auto& b : bits)
+        if (b.bit == bit) return b.button;
+    return -1;
+}
+
+std::string action_key_picture(const char* action) {
+    const int vk = action ? first_key(action) : 0;
+    if (!vk) return {};
+    const std::string file = key_file(vk);
+    return std::find(g_key_files.begin(), g_key_files.end(), file) != g_key_files.end() ? file : std::string();
+}
+
+void set_press_texture(void* model, void* texture) {
+    const int button = keys_shown() && texture ? press_button_of(texture) : -1;
+    if (button >= 0) {
+        std::string file;
+        const char* why = "its button's key";
+        if (t_press_control >= 0) {
+            file = action_key_picture(press_control_action(t_press_control));
+            why  = "its control's key";
+        } else if (const FH2AnnaApi* anna = g_anna) {   // not the game's own: ANNA's
+            const uint16_t cine = anna->size >= offsetof(FH2AnnaApi, cinematic_button) + sizeof(void*) && anna->cinematic_button
+                                      ? anna->cinematic_button() : 0;
+            if (cine && button == press_button_of_bit(cine)) file = action_key_picture("AnnaCinematic"), why = "ANNA's cinematic key";
+            else if (button == kPressDPadDown) file = action_key_picture("AnnaOpen"), why = "ANNA's key";
+        }
+        if (file.empty()) file = key_picture(kPressButtons[button], true);
+        if (!file.empty()) {
+            if (key_aspect(file) > 1) file += "_Sq";
+            if (uint8_t* image = key_image(file + "_Large")) texture = image;
+        }
+        if (g_cfg.debug)
+            logf("HUD press prompt: %ls (control %d), %s", kPressButtons[button], t_press_control, file.empty() ? "the pad's" : (file + ", " + why).c_str());
+    }
+    o_set_button_texture(model, texture);
+}
+
+void hook_press_prompt() {
+    static const uint8_t set_bytes[]  = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B};
+    static const uint8_t show_bytes[] = {0x44, 0x89, 0x4C, 0x24, 0x20};
+    if (!rv(RVA_PRESS_TEXTURES) || !rv(RVA_SET_BUTTON_TEXTURE) || !rv(RVA_PRESS_SHOW) ||
+        code_differs(g_base + rv(RVA_SET_BUTTON_TEXTURE), set_bytes, sizeof set_bytes) ||
+        code_differs(g_base + rv(RVA_PRESS_SHOW), show_bytes, sizeof show_bytes)) {
+        logf("the HUD's press prompts aren't as expected: they show the pad's buttons");
+        return;
+    }
+    if (g_api->hook_function(g_mod, "key icons: HUD press prompt (show)", g_base + rv(RVA_PRESS_SHOW),
+                             reinterpret_cast<void*>(&press_show), reinterpret_cast<void**>(&o_press_show)) &&
+        g_api->hook_function(g_mod, "key icons: HUD press prompt (picture)", g_base + rv(RVA_SET_BUTTON_TEXTURE),
+                             reinterpret_cast<void*>(&set_press_texture), reinterpret_cast<void**>(&o_set_button_texture)))
+        g_api->enable_hooks(g_mod, nullptr);
+    else
+        logf("the HUD's press prompts couldn't be hooked: they show the pad's buttons");
+}
+
 void hook_key_icons() {
     if (g_key_files.empty() || !g_api->hook_call) return;
     static const uint8_t update_bytes[] = {0x89, 0x54, 0x24, 0x10, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x40};
     static const uint8_t string_bytes[] = {0x48, 0x89, 0x4C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30};
-    bool ok = !std::memcmp(g_base + RVA_ICON_UPDATE, update_bytes, sizeof update_bytes) &&
-              !std::memcmp(g_base + RVA_AVUI_STRING, string_bytes, sizeof string_bytes) &&
-              at<uint8_t*>(g_base, RVA_BITMAP_CONVERTER) == g_base + RVA_CAN_CONVERT &&
-              at<uint8_t*>(g_base, RVA_BITMAP_CONVERTER + 8) == g_base + RVA_CONVERT_FROM;
+    bool ok = !code_differs(g_base + rv(RVA_ICON_UPDATE), update_bytes, sizeof update_bytes) &&
+              !code_differs(g_base + rv(RVA_AVUI_STRING), string_bytes, sizeof string_bytes) &&
+              at<uint8_t*>(g_base, rv(RVA_BITMAP_CONVERTER)) == g_base + rv(RVA_CAN_CONVERT) &&
+              at<uint8_t*>(g_base, rv(RVA_BITMAP_CONVERTER) + 8) == g_base + rv(RVA_CONVERT_FROM);
     auto calls_find = [](uintptr_t site) {
-        const uint8_t* p = g_base + site;
-        return p[0] == 0xE8 && p + 5 + at<int32_t>(p, 1) == g_base + RVA_FIND_RESOURCE;
+        const uint8_t* p = g_base + rv(site);
+        return p[0] == 0xE8 && p + 5 + at<int32_t>(p, 1) == g_base + rv(RVA_FIND_RESOURCE);
     };
     for (uintptr_t site : RVA_ICON_FINDS) ok = ok && calls_find(site);
     // What's hooked calls on to the game's own, and does only that unless the help bar's both are.
     o_find_resource = game<FindResourceFn>(RVA_FIND_RESOURCE);
     if (ok)
         for (uintptr_t site : RVA_ICON_FINDS)
-            ok = ok && g_api->hook_call(g_mod, "key icons: FindResource", g_base + site, reinterpret_cast<void*>(&find_icon),
+            ok = ok && g_api->hook_call(g_mod, "key icons: FindResource", g_base + rv(site), reinterpret_cast<void*>(&find_icon),
                                         reinterpret_cast<void**>(&o_find_resource));
     // The activate buttons: optional.
     static const uint8_t activate_bytes[] = {0x40, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24};
-    if (ok && !(!std::memcmp(g_base + RVA_ACTIVATE_UPDATE, activate_bytes, sizeof activate_bytes) &&
+    if (ok && !(!code_differs(g_base + rv(RVA_ACTIVATE_UPDATE), activate_bytes, sizeof activate_bytes) &&
                 calls_find(RVA_ACTIVATE_FIND) &&
-                g_api->hook_call(g_mod, "key icons: FindResource (activate)", g_base + RVA_ACTIVATE_FIND,
+                g_api->hook_call(g_mod, "key icons: FindResource (activate)", g_base + rv(RVA_ACTIVATE_FIND),
                                  reinterpret_cast<void*>(&find_activate_icon), reinterpret_cast<void**>(&o_find_resource))))
         logf("the activate button's pictures aren't as expected: the HUD's prompts show the pad's buttons");
     g_api->enable_hooks(g_mod, nullptr);
     g_icons_hooked = ok;
+    if (ok) hook_press_prompt();
     static const uint8_t set_value_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48};
-    g_shared_ok = ok && !std::memcmp(g_base + RVA_SET_VALUE, set_value_bytes, sizeof set_value_bytes);
+    g_shared_ok = ok && !code_differs(g_base + rv(RVA_SET_VALUE), set_value_bytes, sizeof set_value_bytes);
     static const uint8_t box_float_bytes[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xD9, 0xC7, 0x44, 0x24};
-    g_widths_ok = g_shared_ok && !std::memcmp(g_base + RVA_BOX_FLOAT, box_float_bytes, sizeof box_float_bytes);
+    g_widths_ok = g_shared_ok && !code_differs(g_base + rv(RVA_BOX_FLOAT), box_float_bytes, sizeof box_float_bytes);
     if (ok && !g_shared_ok) logf("SetValue isn't as expected: pictures pages draw themselves show the pad's buttons");
     if (!ok) logf("the help bar's pictures aren't as expected: it shows the pad's buttons");
 }
@@ -3860,7 +4111,7 @@ bool laid_out(uint8_t* el) {
 }
 
 bool bool_property(uint8_t* el, uintptr_t dp_rva) {
-    void* dp = at<void*>(g_base, dp_rva);
+    void* dp = at<void*>(g_base, rv(dp_rva));
     if (!dp) return false;
     uint8_t* boxed = nullptr;
     game<DpGetValueFn>(RVA_DP_GET_VALUE)(el, &boxed, dp);
@@ -3976,19 +4227,19 @@ bool tag_click(uint8_t* ctl) {
 
 uint8_t* map_controller() {
     uint8_t* f = focused_object();
-    if (!f || at<uint8_t*>(f, 0) != g_base + VT_MAP_SCENE) return nullptr;
+    if (!f || at<uint8_t*>(f, 0) != g_base + rv(VT_MAP_SCENE)) return nullptr;
     uint8_t* c = at<uint8_t*>(f, MAP_CONTROLLER);
-    return c && at<uint8_t*>(c, 0) == g_base + VT_MAP_CONTROLLER ? c : nullptr;
+    return c && at<uint8_t*>(c, 0) == g_base + rv(VT_MAP_CONTROLLER) ? c : nullptr;
 }
 
 float ui_height() {
-    uint8_t* app = at<uint8_t*>(g_base, RVA_APPLICATION);
+    uint8_t* app = at<uint8_t*>(g_base, rv(RVA_APPLICATION));
     const float h = app ? at<float>(app, 0x54) : 0.f;
     return h > 0 ? h : 1080.f;
 }
 
 float ui_width() {
-    uint8_t* app = at<uint8_t*>(g_base, RVA_APPLICATION);
+    uint8_t* app = at<uint8_t*>(g_base, rv(RVA_APPLICATION));
     const float w = app ? at<float>(app, 0x50) : 0.f;
     return w > 0 ? w : 1920.f;
 }
@@ -4103,7 +4354,7 @@ void map_frame() {
 // item clicked with the d-pad (or LB/RB, where that's what moves it), as the pad would.
 
 uint8_t* dp_object(uint8_t* el, uintptr_t dp_rva) {
-    void* dp = at<void*>(g_base, dp_rva);
+    void* dp = at<void*>(g_base, rv(dp_rva));
     if (!dp || !el) return nullptr;
     uint8_t* boxed = nullptr;
     game<DpGetValueFn>(RVA_DP_GET_VALUE)(el, &boxed, dp);
@@ -4342,7 +4593,7 @@ const char* focus_name() {
 // results, which are drawn in the driving HUD's window, so its focus alone doesn't tell.
 bool driving_controls_on() {
     if (!o_get_digital) return true;   // can't tell: the focus decides, as before
-    uint8_t* all = at<uint8_t*>(g_base, RVA_INPUTS);
+    uint8_t* all = at<uint8_t*>(g_base, rv(RVA_INPUTS));
     uint8_t* cur = all ? at<uint8_t*>(all, INPUTS_CURRENT) : nullptr;
     return !cur || game<ContextActiveFn>(RVA_CONTEXT_ACTIVE)(cur, kDriving);
 }
@@ -4834,13 +5085,17 @@ void debug_frame() {
 // control) (0x106F040; context 7 is the menus). On that page, with the game window in front,
 // W A S D push them all the way.
 constexpr uintptr_t RVA_GET_ANALOG = 0x106F040;
-constexpr int kDecalX = 111, kDecalY = 112;
+// The menus' controls from 26 up are one further in Fast & Furious (its nitrous is control 26): set in start().
+int kDecalX = 111, kDecalY = 112;
 std::atomic<bool> g_decal_keys{false};
+
+// The stick keys hold the left stick only in Fast & Furious, and not where W A S D are the page's own.
+bool sticks_off() { return !g_ff || g_decal_keys.load() || g_photo_keys.load(); }
 
 // The garage's camera (UICameraTweakBehavior) turns by the right stick, menu controls 113 (right
 // +) and 114 (up +). A left drag on empty space in a menu turns it: this frame's stick values,
 // set before the UI's update and cleared after.
-constexpr int kCamX = 113, kCamY = 114;
+int kCamX = 113, kCamY = 114;
 
 void log_analog(const char* what, int context, int control, float v, void* from) {
     static int lc = -1, ll = -1;
@@ -4860,9 +5115,17 @@ int dbg_state(void* input, int context, int control, uint8_t a) {
     return v;
 }
 // The pad's buttons as 0..1 (the triggers, the handbrake): the keyboard's driving keys go in here.
+// Fast & Furious's garage: a car's close-up revs its engine while the menus' right trigger is held,
+// as menu control 133 read here (the right trigger's key only presses it, elsewhere).
+constexpr int kFfMenuRtHeld = 133;
+
 float get_digital(void* input, int context, int control) {
     const float v = o_get_digital(input, context, control);
     if (v != 0.f && g_cfg.debug) log_analog("digital", context, control, v, RETURN_ADDRESS());
+    if (g_ff && context == 7 && control == kFfMenuRtHeld && g_keyboard) {
+        static const int rt = action_index("ButtonRT");
+        if (rt >= 0 && g_held[rt].load()) return 1.f;
+    }
     return std::max(with_keys(v, input, context, control), look_value(input, context, control));
 }
 
@@ -4896,10 +5159,10 @@ void photo_frame() {
 constexpr uintptr_t RVA_SHOW_PAIRING = 0xB620C0;
 
 bool any_pad() {
-    uint8_t* inputs = at<uint8_t*>(g_base, RVA_INPUTS);
+    uint8_t* inputs = at<uint8_t*>(g_base, rv(RVA_INPUTS));
     if (!inputs) return false;
     for (int i = 0; i < 8; ++i)
-        if (at<void*>(inputs, i * 0x1300 + INPUTS_DEVICE)) return true;
+        if (at<void*>(inputs, i * INPUT_STRIDE + INPUTS_DEVICE)) return true;
     return false;
 }
 using ShowPairingFn = void (*)(void* manager, uint8_t show, uint8_t flag);
@@ -4947,7 +5210,7 @@ ProfileInputFn o_profile_input = nullptr;
 void* profile_input(void* profile, uint8_t flag) {
     void* input = o_profile_input(profile, flag);
     if (input || !g_keyboard || any_pad()) return input;
-    uint8_t* inputs = at<uint8_t*>(g_base, RVA_INPUTS);
+    uint8_t* inputs = at<uint8_t*>(g_base, rv(RVA_INPUTS));
     return inputs ? at<void*>(inputs, INPUTS_CURRENT) : nullptr;
 }
 
@@ -4985,8 +5248,8 @@ std::wstring data_item_heading(uint8_t* item) {
     static int which = -1;   // the property that gave a text once
     for (int k = 0; k < 2; ++k) {
         if (which >= 0 && k != which) continue;
-        uint8_t* prop = g_base + RVA_HEADING_PROPS[k];
-        if (at<uint8_t*>(prop, 0) != g_base + RVA_SIMPLE_PROPERTY_VT || at<uint8_t*>(prop, 0x40) != g_base + RVA_HEADING_NAME) continue;
+        uint8_t* prop = g_base + rv(RVA_HEADING_PROPS[k]);
+        if (at<uint8_t*>(prop, 0) != g_base + rv(RVA_SIMPLE_PROPERTY_VT) || at<uint8_t*>(prop, 0x40) != g_base + rv(RVA_HEADING_NAME)) continue;
         auto get = at<SimpleGetFn>(prop, 0x28);
         if (!get) continue;
         uint8_t* out = simple_get_guarded(get, prop, item);
@@ -5280,15 +5543,15 @@ void detour_update(void* self, float dt) {
 
 bool code_matches() {
     for (const Expect& e : kExpected) {
-        const uint8_t* p = g_base + e.rva;
-        if (std::memcmp(p, e.bytes, e.len) == 0) continue;
+        const uint8_t* p = g_base + rv(e.rva);
+        if (code_differs(p, e.bytes, e.len) == 0) continue;
         char hex[3 * sizeof e.bytes + 1] = {};
         for (std::size_t i = 0; i < sizeof e.bytes; ++i) std::snprintf(hex + 3 * i, 4, "%02X ", p[i]);
         hex[3 * sizeof e.bytes - 1] = 0;
         logf("game code at +0x%llX isn't as expected (%s); not starting", static_cast<unsigned long long>(e.rva), hex);
         return false;
     }
-    if (at<uint8_t*>(g_base, RVA_UI_UPDATE_SLOT) != g_base + RVA_UI_UPDATE) {
+    if (at<uint8_t*>(g_base, rv(RVA_UI_UPDATE_SLOT)) != g_base + rv(RVA_UI_UPDATE)) {
         logf("UserInterface::Update isn't where expected; not starting");
         return false;
     }
@@ -5471,7 +5734,7 @@ DWORD nitro_button() {
     };
     wchar_t name[32] = {};
     GetPrivateProfileStringW(L"Settings", L"NitroButton", L"LB", name, 32,
-                             (std::wstring(g_api->azimuth_dir) + L"\\fh2-mods\\FnFNitro.ini").c_str());
+                             (mods_dir() + L"FnFNitro.ini").c_str());
     bit = XINPUT_GAMEPAD_LEFT_SHOULDER;   // as FnFNitro: unknown names are LB
     for (const auto& n : names)
         if (!_wcsicmp(name, n.name)) bit = n.bit;
@@ -6148,7 +6411,7 @@ void** d_get_resource(void* reader, void** out) {
     void** r = o_get_resource(reader, out);
     // The page loader's call, or Extra Options' (from its own DLL): nothing else outside the game calls it.
     const bool in_game = from >= reinterpret_cast<uintptr_t>(g_base) && from < g_image_end;
-    if (r == out && out && *out && (!in_game || from == reinterpret_cast<uintptr_t>(g_base) + RVA_PAGE_XAML_RETURN))
+    if (r == out && out && *out && (!in_game || from == reinterpret_cast<uintptr_t>(g_base) + rv(RVA_PAGE_XAML_RETURN)))
         edit_page(out);
     return r;
 }
@@ -6213,21 +6476,21 @@ void hook_settings_tile() {
     };
     static const uint8_t notify_bytes[] = {0x40, 0x57, 0x48, 0x83, 0xEC, 0x60, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE};
     static const uint8_t string_bytes[] = {0x48, 0x89, 0x4C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30};
-    g_refresh_ok = !std::memcmp(g_base + RVA_NOTIFY_PROP, notify_bytes, sizeof notify_bytes) &&
-                   !std::memcmp(g_base + RVA_AVUI_STRING, string_bytes, sizeof string_bytes);
+    g_refresh_ok = !code_differs(g_base + rv(RVA_NOTIFY_PROP), notify_bytes, sizeof notify_bytes) &&
+                   !code_differs(g_base + rv(RVA_AVUI_STRING), string_bytes, sizeof string_bytes);
     if (!g_refresh_ok) logf("PropertyChanged isn't as expected: a preset's keys show the next time the page opens");
     for (const Expect& e : checks)
-        if (std::memcmp(g_base + e.rva, e.bytes, e.len)) {
+        if (code_differs(g_base + rv(e.rva), e.bytes, e.len)) {
             logf("the Settings page's code isn't as expected (game+0x%llX): the keys stay on the MODS page",
                  static_cast<unsigned long long>(e.rva));
             return;
         }
     FH2Hook* hooks[] = {
-        g_api->hook_function(g_mod, "Settings tile: wire the tiles", g_base + RVA_PAUSE_WIRE_TILES,
+        g_api->hook_function(g_mod, "Settings tile: wire the tiles", g_base + rv(RVA_PAUSE_WIRE_TILES),
                              reinterpret_cast<void*>(&d_wire_tiles), reinterpret_cast<void**>(&o_wire_tiles)),
-        g_api->hook_function(g_mod, "Settings tile: HUD page scene record", g_base + RVA_HUD_SCENE_RECORD,
+        g_api->hook_function(g_mod, "Settings tile: HUD page scene record", g_base + rv(RVA_HUD_SCENE_RECORD),
                              reinterpret_cast<void*>(&d_hud_scene), reinterpret_cast<void**>(&o_hud_scene)),
-        g_api->hook_function(g_mod, "Settings tile: page XAML", g_base + RVA_GET_RESOURCE,
+        g_api->hook_function(g_mod, "Settings tile: page XAML", g_base + rv(RVA_GET_RESOURCE),
                              reinterpret_cast<void*>(&d_get_resource), reinterpret_cast<void**>(&o_get_resource)),
     };
     for (FH2Hook* h : hooks)
@@ -6242,8 +6505,13 @@ void hook_settings_tile() {
 
 DWORD WINAPI start(LPVOID) {
     g_base = static_cast<uint8_t*>(g_api->wait_for_code(0xFFFFFFFFu));
+    if (g_ff) {
+        // The menus' controls from 26 up are one further in Fast & Furious (its nitrous is 26)
+        ++kDecalX, ++kDecalY, ++kCamX, ++kCamY;
+        logf("Fast & Furious: its offsets (%d), its nitrous on the Nitro key", static_cast<int>(sizeof kFF / sizeof kFF[0]));
+    }
     if (!g_base || !code_matches()) return 0;
-    void** slot = reinterpret_cast<void**>(g_base + RVA_UI_UPDATE_SLOT);
+    void** slot = reinterpret_cast<void**>(g_base + rv(RVA_UI_UPDATE_SLOT));
     if (!g_api->hook_pointer(g_mod, "UserInterface::Update", slot, reinterpret_cast<void*>(&detour_update),
                              reinterpret_cast<void**>(&o_update)) ||
         !g_api->enable_hooks(g_mod, nullptr)) {
@@ -6252,16 +6520,16 @@ DWORD WINAPI start(LPVOID) {
     }
     // Pad-level presses for the help bar: optional, keys are sent without it.
     static const uint8_t pressed_bytes[] = {0x44, 0x88, 0x4C, 0x24, 0x20, 0x55, 0x57, 0x41, 0x54, 0x41, 0x57, 0x48};
-    if (!std::memcmp(g_base + RVA_WAS_PRESSED, pressed_bytes, sizeof pressed_bytes) &&
-        g_api->hook_function(g_mod, "input WasPressed", g_base + RVA_WAS_PRESSED, reinterpret_cast<void*>(&was_pressed),
+    if (!code_differs(g_base + rv(RVA_WAS_PRESSED), pressed_bytes, sizeof pressed_bytes) &&
+        g_api->hook_function(g_mod, "input WasPressed", g_base + rv(RVA_WAS_PRESSED), reinterpret_cast<void*>(&was_pressed),
                              reinterpret_cast<void**>(&o_was_pressed)))
         g_api->enable_hooks(g_mod, nullptr);
     else
         o_was_pressed = nullptr, logf("the input check isn't as expected: help bar clicks send keys only");
     // The decal editor's W A S D: optional too.
     static const uint8_t analog_bytes[] = {0x40, 0x53, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x68};
-    if (!std::memcmp(g_base + RVA_GET_ANALOG, analog_bytes, sizeof analog_bytes) &&
-        g_api->hook_function(g_mod, "input GetAnalog", g_base + RVA_GET_ANALOG, reinterpret_cast<void*>(&get_analog),
+    if (!code_differs(g_base + rv(RVA_GET_ANALOG), analog_bytes, sizeof analog_bytes) &&
+        g_api->hook_function(g_mod, "input GetAnalog", g_base + rv(RVA_GET_ANALOG), reinterpret_cast<void*>(&get_analog),
                              reinterpret_cast<void**>(&o_get_analog)))
         g_api->enable_hooks(g_mod, nullptr);
     else
@@ -6269,17 +6537,17 @@ DWORD WINAPI start(LPVOID) {
     // The keyboard's driving keys: GetAnalog (above), GetDigital and WasPressed, in context 0.
     static const uint8_t digital_bytes[] = {0x40, 0x53, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x58};
     static const uint8_t active_bytes[]  = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x83, 0x79, 0x58, 0x00, 0x8B};
-    if (!std::memcmp(g_base + RVA_CONTEXT_ACTIVE, active_bytes, sizeof active_bytes) && o_get_analog && o_was_pressed &&
-        !std::memcmp(g_base + RVA_GET_DIGITAL, digital_bytes, sizeof digital_bytes) &&
-        g_api->hook_function(g_mod, "input GetDigital", g_base + RVA_GET_DIGITAL, reinterpret_cast<void*>(&get_digital),
+    if (!code_differs(g_base + rv(RVA_CONTEXT_ACTIVE), active_bytes, sizeof active_bytes) && o_get_analog && o_was_pressed &&
+        !code_differs(g_base + rv(RVA_GET_DIGITAL), digital_bytes, sizeof digital_bytes) &&
+        g_api->hook_function(g_mod, "input GetDigital", g_base + rv(RVA_GET_DIGITAL), reinterpret_cast<void*>(&get_digital),
                              reinterpret_cast<void**>(&o_get_digital)))
         g_api->enable_hooks(g_mod, nullptr);
     else
         o_get_digital = nullptr, logf("the game's input isn't as expected: no keys for driving");
     // A prompt taking the press: optional (without it, the HUD's other prompts miss the key's).
     static const uint8_t consume_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18};
-    if (o_get_digital && !std::memcmp(g_base + RVA_CONSUME, consume_bytes, sizeof consume_bytes) &&
-        g_api->hook_function(g_mod, "input Consume", g_base + RVA_CONSUME, reinterpret_cast<void*>(&consume),
+    if (o_get_digital && !code_differs(g_base + rv(RVA_CONSUME), consume_bytes, sizeof consume_bytes) &&
+        g_api->hook_function(g_mod, "input Consume", g_base + rv(RVA_CONSUME), reinterpret_cast<void*>(&consume),
                              reinterpret_cast<void**>(&o_consume)))
         g_api->enable_hooks(g_mod, nullptr);
     else
@@ -6292,15 +6560,15 @@ DWORD WINAPI start(LPVOID) {
     if (g_keyboard && g_api->api_version >= 7) {
         static const uint8_t give_up[] = {0x0F, 0x84, 0x9B, 0x01, 0x00, 0x00};
         static const uint8_t ask[]     = {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00};   // nop
-        if (FH2Hook* p = g_api->patch_bytes(g_mod, "sign in without a pad", g_base + 0xE7ECC4, give_up, ask, sizeof ask))
+        if (FH2Hook* p = g_api->patch_bytes(g_mod, "sign in without a pad", g_base + rv(0xE7ECC4), give_up, ask, sizeof ask))
             g_api->enable_hooks(g_mod, p);
         else
             logf("signing in isn't as expected: without a pad, sign in needs one");
     }
     // No "Controller disconnected" while the keyboard plays: optional.
     static const uint8_t pairing_bytes[] = {0x48, 0x8B, 0xC4, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0xC8};
-    if (!std::memcmp(g_base + RVA_SHOW_PAIRING, pairing_bytes, sizeof pairing_bytes) &&
-        g_api->hook_function(g_mod, "show controller pairing", g_base + RVA_SHOW_PAIRING, reinterpret_cast<void*>(&show_pairing),
+    if (!code_differs(g_base + rv(RVA_SHOW_PAIRING), pairing_bytes, sizeof pairing_bytes) &&
+        g_api->hook_function(g_mod, "show controller pairing", g_base + rv(RVA_SHOW_PAIRING), reinterpret_cast<void*>(&show_pairing),
                              reinterpret_cast<void**>(&o_show_pairing)))
         g_api->enable_hooks(g_mod, nullptr);
     else
@@ -6308,24 +6576,24 @@ DWORD WINAPI start(LPVOID) {
     // Photo mode without a pad: optional.
     static const uint8_t profile_input_bytes[] = {0x40, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE,
                                                   0xFF, 0xFF, 0xFF, 0x48, 0x89, 0x5C, 0x24, 0x48, 0x0F, 0xB6, 0xDA};
-    if (o_show_pairing && !std::memcmp(g_base + RVA_PROFILE_INPUT, profile_input_bytes, sizeof profile_input_bytes) &&
-        g_api->hook_function(g_mod, "profile's input", g_base + RVA_PROFILE_INPUT, reinterpret_cast<void*>(&profile_input),
+    if (o_show_pairing && !code_differs(g_base + rv(RVA_PROFILE_INPUT), profile_input_bytes, sizeof profile_input_bytes) &&
+        g_api->hook_function(g_mod, "profile's input", g_base + rv(RVA_PROFILE_INPUT), reinterpret_cast<void*>(&profile_input),
                              reinterpret_cast<void**>(&o_profile_input)))
         g_api->enable_hooks(g_mod, nullptr);
     else
         logf("the profile's input isn't as expected: without a pad, photo mode doesn't start");
     // The bytes before the call: cmp byte [rbx+4], 0 / jne / lea rdx, [rdi+0x28] / mov rcx, rdi.
     static const uint8_t pause_bytes[] = {0x80, 0x7B, 0x04, 0x00, 0x75, 0x0C, 0x48, 0x8D, 0x57, 0x28, 0x48, 0x8B, 0xCF, 0xE8};
-    if (o_show_pairing && !std::memcmp(g_base + RVA_PAD_LOST_PAUSE - 13, pause_bytes, sizeof pause_bytes) &&
-        g_api->hook_call(g_mod, "HUD: pause while the pad is gone", g_base + RVA_PAD_LOST_PAUSE, reinterpret_cast<void*>(&pad_lost_pause),
+    if (o_show_pairing && !code_differs(g_base + rv(RVA_PAD_LOST_PAUSE) - 13, pause_bytes, sizeof pause_bytes) &&
+        g_api->hook_call(g_mod, "HUD: pause while the pad is gone", g_base + rv(RVA_PAD_LOST_PAUSE), reinterpret_cast<void*>(&pad_lost_pause),
                          reinterpret_cast<void**>(&o_pad_lost_pause)))
         g_api->enable_hooks(g_mod, nullptr);
     else
         logf("the HUD's pause isn't as expected: without a pad, the game may pause again when resumed");
     static const uint8_t set_input_bytes[] = {0x48, 0x89, 0x91, 0x88, 0x00, 0x00, 0x00, 0xC3};
-    void** set_input_slot = reinterpret_cast<void**>(g_base + RVA_UI_SET_INPUT_SLOT);
-    if (o_show_pairing && *set_input_slot == g_base + RVA_UI_SET_INPUT &&
-        !std::memcmp(g_base + RVA_UI_SET_INPUT, set_input_bytes, sizeof set_input_bytes) &&
+    void** set_input_slot = reinterpret_cast<void**>(g_base + rv(RVA_UI_SET_INPUT_SLOT));
+    if (o_show_pairing && *set_input_slot == g_base + rv(RVA_UI_SET_INPUT) &&
+        !code_differs(g_base + rv(RVA_UI_SET_INPUT), set_input_bytes, sizeof set_input_bytes) &&
         g_api->hook_pointer(g_mod, "UserInterface::SetInput", set_input_slot, reinterpret_cast<void*>(&ui_set_input),
                             reinterpret_cast<void**>(&o_ui_set_input)))
         g_api->enable_hooks(g_mod, nullptr);
@@ -6334,20 +6602,20 @@ DWORD WINAPI start(LPVOID) {
     // The keys that hold the pad's own buttons (the radio): optional. Not checked here: FH2 ANNA may
     // have hooked it already (the platform checks the game's bytes, and shares the function).
     if (o_get_digital &&
-        g_api->hook_function(g_mod, "input update", g_base + RVA_INPUT_UPDATE, reinterpret_cast<void*>(&input_update),
+        g_api->hook_function(g_mod, "input update", g_base + rv(RVA_INPUT_UPDATE), reinterpret_cast<void*>(&input_update),
                              reinterpret_cast<void**>(&o_input_update)))
         g_api->enable_hooks(g_mod, nullptr);
     else
         logf("the game's input update isn't as expected: no keys for the radio");
     if (g_cfg.debug) {   // which game code asks about which button (for finding new ones)
-        if (g_api->hook_function(g_mod, "input ButtonState (debug)", g_base + 0x106E690, reinterpret_cast<void*>(&dbg_state),
+        if (g_api->hook_function(g_mod, "input ButtonState (debug)", g_base + rv(0x106E690), reinterpret_cast<void*>(&dbg_state),
                                  reinterpret_cast<void**>(&o_dbg_state)))
             g_api->enable_hooks(g_mod, nullptr);
     }
     // The garage camera's wheel zoom: optional.
     static const uint8_t garage_bytes[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x48, 0x89};
-    if (!std::memcmp(g_base + RVA_GARAGE_CAMERA, garage_bytes, sizeof garage_bytes) &&
-        g_api->hook_function(g_mod, "garage camera", g_base + RVA_GARAGE_CAMERA, reinterpret_cast<void*>(&garage_camera),
+    if (!code_differs(g_base + rv(RVA_GARAGE_CAMERA), garage_bytes, sizeof garage_bytes) &&
+        g_api->hook_function(g_mod, "garage camera", g_base + rv(RVA_GARAGE_CAMERA), reinterpret_cast<void*>(&garage_camera),
                              reinterpret_cast<void**>(&o_garage_camera)))
         g_api->enable_hooks(g_mod, nullptr);
     else
@@ -6355,9 +6623,9 @@ DWORD WINAPI start(LPVOID) {
     // Photo mode's camera: optional, the rest works without it. The function, not CCamPhotoMode's
     // vtable slot: the Autoshow's photo mode camera (CUIPhotoModeCamera) has it in its own vtable.
     static const uint8_t photo_bytes[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x80, 0xB9, 0x2C, 0x02, 0x00, 0x00};
-    if (at<uint8_t*>(g_base, RVA_PHOTO_INPUT_SLOT) == g_base + RVA_PHOTO_INPUT &&
-        !std::memcmp(g_base + RVA_PHOTO_INPUT, photo_bytes, sizeof photo_bytes) &&
-        g_api->hook_function(g_mod, "photo mode camera input", g_base + RVA_PHOTO_INPUT, reinterpret_cast<void*>(&photo_input),
+    if (at<uint8_t*>(g_base, rv(RVA_PHOTO_INPUT_SLOT)) == g_base + rv(RVA_PHOTO_INPUT) &&
+        !code_differs(g_base + rv(RVA_PHOTO_INPUT), photo_bytes, sizeof photo_bytes) &&
+        g_api->hook_function(g_mod, "photo mode camera input", g_base + rv(RVA_PHOTO_INPUT), reinterpret_cast<void*>(&photo_input),
                              reinterpret_cast<void**>(&o_photo_input)))
         g_api->enable_hooks(g_mod, nullptr);
     else
@@ -6385,6 +6653,8 @@ DWORD WINAPI start(LPVOID) {
 FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* api) {
     if (api->api_version < 3) return 1;
     g_api = api;
+    // Fast & Furious (platform 2.10.0, API 13): asking tells the platform this mod knows which game runs
+    g_ff = api->api_version >= 13 && api->game() == FH2MOD_GAME_FF;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        reinterpret_cast<LPCWSTR>(&fh2mod_init), &g_self);
     FH2ModInfo info{};

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(fh2mouse VERSION 1.7.0 LANGUAGES C CXX RC)
+project(fh2mouse VERSION 1.8.0 LANGUAGES C CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -7,9 +7,14 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
-add_subdirectory(platform)   # fh2mod_platform (d3dcompiler_47.dll / DWrite.dll) and fh2mod_api
+# The platform: the submodule, or another checkout (-DFH2MOUSE_PLATFORM=..., e.g. one with Fast & Furious support, 2.10.0)
+set(FH2MOUSE_PLATFORM ${CMAKE_SOURCE_DIR}/platform CACHE PATH "the FH2 Mod Platform source")
+add_subdirectory(${FH2MOUSE_PLATFORM} platform)   # fh2mod_platform (d3dcompiler_47.dll / DWrite.dll) and fh2mod_api
 
-add_library(fh2mouse SHARED src/fh2mouse.cpp src/keyicons.rc)
+add_library(fh2mouse SHARED src/fh2mouse.cpp src/keyicons.rc ${FH2MOUSE_PLATFORM}/third_party/minhook/src/hde/hde64.c)
+# HDE (MinHook's, BSD 2-Clause): code_differs' instruction by instruction check in Fast & Furious
+set_source_files_properties(${FH2MOUSE_PLATFORM}/third_party/minhook/src/hde/hde64.c PROPERTIES COMPILE_OPTIONS "$<$<NOT:$<BOOL:${MSVC}>>:-w>")
+target_include_directories(fh2mouse PRIVATE ${FH2MOUSE_PLATFORM}/third_party/minhook/src)
 # rc files don't track what they embed, so changing a key picture would not rebuild the DLL
 file(GLOB KEY_ICONS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/keyicons/*.png)
 set_source_files_properties(src/keyicons.rc PROPERTIES OBJECT_DEPENDS "${KEY_ICONS}")
