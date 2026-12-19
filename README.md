@@ -96,8 +96,11 @@ You need Azimuth and the FH2 Mod Platform, which every platform mod ships. Extra
 
 ```
 DWrite.dll                 the FH2 Mod Platform
-fh2-mods\FH2Mouse.dll      this mod
+fh2-mods\FH2Mouse.dll      this mod, for Forza Horizon 2
+fh2ff-mods\FH2Mouse.dll    the same mod, for Forza Horizon 2 Presents Fast & Furious
 ```
+
+Fast & Furious needs FH2 Mod Platform 2.10.0 or later (the zip ships it). Both games share the same `FH2Mouse\FH2Mouse.ini`. If you only play one of them, you can delete the other game's folder.
 
 The zip ships the platform as `DWrite.dll` only, since Azimuth 1.0.3 no longer loads `d3dcompiler_47.dll`. If you have a `d3dcompiler_47.dll` from an older mod, it can stay; it's simply not used.
 
@@ -106,7 +109,7 @@ The zip ships the platform as `DWrite.dll` only, since Azimuth 1.0.3 no longer l
 
 Start the game and move the mouse. The first launch creates `FH2Mouse\FH2Mouse.ini` next to `azimuth.exe`.
 
-To remove it, delete `fh2-mods\FH2Mouse.dll` and the `FH2Mouse` folder.
+To remove it, delete `fh2-mods\FH2Mouse.dll`, `fh2ff-mods\FH2Mouse.dll` and the `FH2Mouse` folder.
 
 ## Settings
 

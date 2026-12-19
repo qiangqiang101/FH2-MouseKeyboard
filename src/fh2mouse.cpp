@@ -47,7 +47,7 @@ FH2Mod* g_mod          = nullptr;
 uint8_t* g_base        = nullptr;
 
 // Which game runs: Forza Horizon 2 (the 24 Nov 2015 exe the offsets here are from) or Forza Horizon 2 Presents Fast &
-// Furious (the 27 Jul 2015 exe, platform 2.10.0 / API 13). Fast & Furious is a build of the same game: the code is
+// Furious (the 27 Jul 2015 exe, platform 2.10.0 / API 14). Fast & Furious is a build of the same game: the code is
 // there too, at other offsets (ff_offsets.inc). rv(fh2 offset) is the running game's; 0 when Fast & Furious's isn't
 // known, which start() checks for all of them before anything is hooked.
 bool g_ff = false;
@@ -6653,8 +6653,8 @@ DWORD WINAPI start(LPVOID) {
 FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* api) {
     if (api->api_version < 3) return 1;
     g_api = api;
-    // Fast & Furious (platform 2.10.0, API 13): asking tells the platform this mod knows which game runs
-    g_ff = api->api_version >= 13 && api->game() == FH2MOD_GAME_FF;
+    // Fast & Furious (platform 2.10.0, API 14): asking tells the platform this mod knows which game runs
+    g_ff = api->api_version >= 14 && api->game() == FH2MOD_GAME_FF;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        reinterpret_cast<LPCWSTR>(&fh2mod_init), &g_self);
     FH2ModInfo info{};
