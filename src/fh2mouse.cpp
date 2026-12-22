@@ -12,6 +12,7 @@ extern "C" {
 #include "hde/hde64.h"   // MinHook's (the platform's third_party): code_differs' instruction by instruction check
 }
 #include "key_art.h"
+#include "furiousgarage_input.h"   // Furious Garage's keyboard and mouse interface (see "Furious Garage")
 #include "lang.h"
 
 #include <windows.h>
@@ -359,11 +360,13 @@ const Action kActions[] = {
     {"ButtonX", "Menu: X button", "X", -1, 0, KEY_X, true, 0x4000ull},
     {"ButtonY", "Menu: Y button", "Y", -1, 0, KEY_Y, true, 0x8000ull},
     // And the rest the help bar offers: View ("Setup manager", "Hide UI"), the triggers ("Select /
-    // Unselect Layer") and the stick clicks ("Advanced camera"). The triggers aren't buttons, so
-    // they're pressed, not held.
+    // Unselect Layer") and the stick clicks ("Advanced camera"). The triggers are held as the pad's
+    // trigger bits in the game's buttons (LT 0x400, RT 0x800: menu controls 131 / 134 pressed, 130 / 133
+    // let go): the car meet's "Show / Hide player list" goes by them, and pressed only as their keys,
+    // the list (focused once shown) took the second press and never hid.
     {"ButtonView", "Menu: View button", "Tab", -1, 0, KEY_VIEW, true, 0x20ull},
-    {"ButtonLT", "Menu: left trigger", "Z", -1, 0, KEY_LT, true},
-    {"ButtonRT", "Menu: right trigger", "C", -1, 0, KEY_RT, true},
+    {"ButtonLT", "Menu: left trigger", "Z", -1, 0, KEY_LT, true, 0x400ull},
+    {"ButtonRT", "Menu: right trigger", "C", -1, 0, KEY_RT, true, 0x800ull},
     {"ButtonLS", "Menu: left stick click", "F", -1, 0, KEY_LS_CLICK, true, 0x40ull},
     {"ButtonRS", "Menu: right stick click", "V", -1, 0, KEY_RS_CLICK, true, 0x80ull},
     // The pad's Menu button in the menus (EventLab's SORT and its Blueprint Builder Library): Esc is Back
@@ -1045,7 +1048,6 @@ void add_keyboard_rows() {
     for (int i = 0; i < kActionCount; ++i) {
         const Action& a = kActions[i];
         if (!std::strcmp(a.name, "Nitro") && !nitro && !g_ff) continue;   // Fast & Furious's own nitrous needs no mod
-        if (is_stick_action(a.name) && !g_ff) continue;                      // its garage's
         if (!std::strcmp(a.name, "Horn") && !horn) continue;
         if (a.extra && !g_extra_options) continue;
         if (is_anna_action(a.name) && !anna) continue;
@@ -2144,6 +2146,12 @@ struct EventLabInputApi {
 constexpr uint32_t kElKeys = 0x1, kElLook = 0x2, kElDrive = 0x4, kElTyping = 0x8;   // EVENTLAB_WANTS_*
 const EventLabInputApi* g_el = nullptr;
 uint32_t el_wants() { return g_el ? g_el->wants() : 0; }
+// Furious Garage's interface (see "Furious Garage")
+const FuriousGarageInputApi* g_fg = nullptr;
+uint32_t fg_wants() { return g_fg ? g_fg->wants() : 0; }
+uint32_t fg_takes() { return g_fg ? g_fg->takes() : 0; }
+std::atomic<float> g_fg_look_x{0}, g_fg_look_y{0};   // the mouse's move, in pixels
+std::atomic<uint32_t> g_fg_mouse{0};                 // its left button down while it looks round (its A)
 std::atomic<float> g_el_look_x{0}, g_el_look_y{0};   // the mouse's move, in pixels
 std::atomic<float> g_el_wheel{0};                    // the wheel's notches
 std::atomic<uint32_t> g_el_mouse{0};                 // its buttons down: left 1, right 2, side 4 / 8
@@ -2186,7 +2194,8 @@ void look_frame() {
     const bool front = h && GetForegroundWindow() == h;
     const bool drone = front && drone_flying();
     const bool el    = front && !drone && (el_wants() & kElLook);   // EventLab's Blueprint Builder (see "EventLab")
-    const bool on    = drone || el || (g_cfg.free_look && front && o_get_digital && !g_in_menu.load() &&
+    const bool fg    = front && !drone && !el && (fg_wants() & 0x1u);   // Furious Garage's Forzavista (see "Furious Garage")
+    const bool on    = drone || el || fg || (g_cfg.free_look && front && o_get_digital && !g_in_menu.load() &&
                                        GetTickCount() - g_look_asked.load() < 250);
     RECT r{};
     POINT mid{}, p{};
@@ -2201,10 +2210,11 @@ void look_frame() {
         SetCursorPos(mid.x, mid.y);
         return;
     }
-    if (drone || el) {   // the drone's (or EventLab's), as far as it moved
+    if (drone || el || fg) {   // the drone's (or EventLab's, or Furious Garage's), as far as it moved
         g_look_yaw = 0;
         if (p.x != mid.x || p.y != mid.y) {
             if (drone) add(g_drone_look_x, static_cast<float>(p.x - mid.x)), add(g_drone_look_y, static_cast<float>(p.y - mid.y));
+            else if (fg) add(g_fg_look_x, static_cast<float>(p.x - mid.x)), add(g_fg_look_y, static_cast<float>(p.y - mid.y));
             else add(g_el_look_x, static_cast<float>(p.x - mid.x)), add(g_el_look_y, static_cast<float>(p.y - mid.y));
             SetCursorPos(mid.x, mid.y);
         }
@@ -3468,6 +3478,42 @@ void write_key(const std::string& name, const std::string& key, const uint8_t* g
 // the game will load (it doesn't see files that come later), written before it starts.
 int first_key(const char* action);
 
+// `src` (128 x 128 coverage) drawn onto `dst` at `scale`, its middle at (cx, cy).
+void blit_scaled(const uint8_t* src, uint8_t* dst, float scale, float cx, float cy) {
+    for (int y = 0; y < kKeySize; ++y)
+        for (int x = 0; x < kKeySize; ++x) {
+            const float sx = (x + 0.5f - cx) / scale + 64 - 0.5f, sy = (y + 0.5f - cy) / scale + 64 - 0.5f;
+            const int x0 = static_cast<int>(std::floor(sx)), y0 = static_cast<int>(std::floor(sy));
+            if (x0 < -1 || y0 < -1 || x0 >= kKeySize || y0 >= kKeySize) continue;
+            const float fx = sx - x0, fy = sy - y0;
+            auto px = [&](int u, int v) { return u < 0 || v < 0 || u >= kKeySize || v >= kKeySize ? 0.f : static_cast<float>(src[v * kKeySize + u]); };
+            const float v = (px(x0, y0) * (1 - fx) + px(x0 + 1, y0) * fx) * (1 - fy) + (px(x0, y0 + 1) * (1 - fx) + px(x0 + 1, y0 + 1) * fx) * fy;
+            uint8_t& c = dst[y * kKeySize + x];
+            c = static_cast<uint8_t>(std::max<float>(c, std::min(255.f, v + 0.5f)));
+        }
+}
+
+// A mouse, drawn (no font or picture has one): its body a rounded outline, its two buttons split, on the key's 128 x 128.
+void draw_mouse(uint8_t* cov) {
+    const float cx = 64, cy = 66, hw = 26, hh = 40, r = 26, t = 7;   // half width / height, corner radius, line
+    const float split = cy - 10;                                       // the buttons' bottom edge
+    for (int y = 0; y < kKeySize; ++y)
+        for (int x = 0; x < kKeySize; ++x) {
+            const float px = x + 0.5f - cx, py = y + 0.5f - cy;
+            // the body's outline: the distance to a rounded rectangle's edge
+            const float qx = std::fabs(px) - (hw - r), qy = std::fabs(py) - (hh - r);
+            const float out = std::hypot(std::max(qx, 0.f), std::max(qy, 0.f)) + std::min(std::max(qx, qy), 0.f) - r;
+            float a = std::max(0.f, std::min(1.f, t / 2 + 0.5f - std::fabs(out)));
+            if (out < 0) {   // inside: the line between the buttons, and the buttons' bottom edge
+                const float v = (y + 0.5f < split) ? std::max(0.f, std::min(1.f, t / 2 + 0.5f - std::fabs(px))) : 0.f;
+                const float h = std::max(0.f, std::min(1.f, t / 2 + 0.5f - std::fabs(y + 0.5f - split)));
+                a = std::max(a, std::max(v, h));
+            }
+            uint8_t& c = cov[y * kKeySize + x];
+            c = static_cast<uint8_t>(std::max<float>(c, a * 255.f));
+        }
+}
+
 void write_key_icons() {
     std::vector<int> vks;   // FH2 ANNA's among them: its HUD shows its keys (FH2MouseKeys/Key_43...)
     for (const char* c : kKeyChoices)
@@ -3496,12 +3542,35 @@ void write_key_icons() {
     std::fill(glyph.begin(), glyph.end(), 0);
     draw_art(*kKeyArrows[2], glyph.data(), 0.62f, -24, 0), draw_art(*kKeyArrows[3], glyph.data(), 0.62f, 24, 0);
     write_key("Key_LeftRight", "LeftRight", glyph.data());
-    if (g_ff) {   // the garage's left stick: its two keys, unless they're the arrows (Key_LeftRight)
+    {   // the left stick (F&F's garage, FH2's car meet, Furious Garage): its two keys, unless they're the arrows (Key_LeftRight)
         const int a = first_key("StickLeft"), b = first_key("StickRight");
         if (a && b && arrow_of(a) < 0 && arrow_of(b) < 0) {
             std::fill(glyph.begin(), glyph.end(), 0);
             if (draw_label(key_label(a) + L"/" + key_label(b), glyph.data()))
                 write_key(pair_file(a, b), key_name(a) + key_name(b), glyph.data());
+        }
+    }
+    {   // the mouse, for the right stick where the mouse looks round (Furious Garage's Forzavista) or turns a camera
+        std::fill(glyph.begin(), glyph.end(), 0);
+        draw_mouse(glyph.data());
+        write_key("Key_Mouse", "Mouse", glyph.data());
+    }
+    {   // the four walking keys (the Drone keys: Furious Garage's Forzavista walks with them), as one picture
+        const int k[4] = {first_key("DroneForward"), first_key("DroneLeft"), first_key("DroneBack"), first_key("DroneRight")};
+        if (k[0] && k[1] && k[2] && k[3]) {
+            // laid out as on the keyboard: forward on top, left back right below (four letters in a row were too small)
+            std::fill(glyph.begin(), glyph.end(), 0);
+            std::vector<uint8_t> one(kKeySize * kKeySize);
+            const float at[4][2] = {{64, 36}, {24, 88}, {64, 88}, {104, 88}};
+            bool ok = true;
+            for (int i = 0; i < 4 && ok; ++i) {
+                std::fill(one.begin(), one.end(), 0);
+                ok = draw_label(key_label(k[i]), one.data());
+                if (ok) blit_scaled(one.data(), glyph.data(), 0.36f, at[i][0], at[i][1]);
+            }
+            // W A S D: the DLL's own wide picture (keyicons\Walk.png, as Enter's); other keys: the cluster drawn here
+            const bool wasd = k[0] == 'W' && k[1] == 'A' && k[2] == 'S' && k[3] == 'D';
+            if (ok) write_key("Key_Walk", wasd ? "Walk" : "WalkKeys", glyph.data());
         }
     }
     logf("key icons: %d pictures, %d of them from FH2Mouse\\KeyIcons", static_cast<int>(g_key_files.size()), g_custom_keys);
@@ -3521,6 +3590,15 @@ int first_key(const char* action) {
 // The picture for a pad button ("X", "DPadUpDown"), or "": the key of the action that presses it
 // in the menus, or while driving.
 std::string key_picture(const std::wstring& button, bool driving) {
+    auto ours = [](const char* f) { return std::find(g_key_files.begin(), g_key_files.end(), f) != g_key_files.end() ? std::string(f) : std::string(); };
+    // the right stick (not its click) in the menus: the mouse turns the camera there (a drag) or looks round (Furious
+    // Garage's Forzavista, held in the middle)
+    if (!driving && button.rfind(L"RightThumb", 0) == 0 && button != L"RightThumbButton") return ours("Key_Mouse");
+    // the left stick on Furious Garage's car page, which Forzavista and its seat show again without making its help bar
+    // anew (its pictures are those from the car page): Forzavista walks with the Drone keys. (Its row, a page of its
+    // own, keeps the stick keys: they change car there.)
+    if (!driving && button.rfind(L"LeftThumb", 0) == 0 && (fg_wants() & (FURIOUSGARAGE_WANTS_WALK | FURIOUSGARAGE_WANTS_GAS)))
+        return ours("Key_Walk");
     static const struct { const wchar_t* button; const char* menu[2]; const char* driving[2]; } buttons[] = {
         {L"A", {"Accept"}, {}},
         {L"B", {"Back"}, {}},
@@ -4938,6 +5016,19 @@ void on_event(const Event& e) {
         case Ev::X2Up: g_el_mouse &= ~8u; break;
         default: break;
         }
+    // Furious Garage's Forzavista, the mouse looking round (see "Furious Garage"): the left click is its A (the part
+    // looked at; in the seat, the engine), and the game's too unless Furious Garage takes A (at the driver's door the
+    // game's A takes the camera into the seat).
+    if (!drone_flying() && (fg_wants() & FURIOUSGARAGE_WANTS_LOOK)) switch (e.type) {
+        case Ev::LDown:
+            g_fg_mouse |= 1u;
+            // (the pad's A held a moment, as Enter holds it: the page's wait for A looks at the pad's button)
+            if (!(fg_takes() & 0x1000u) && !click_pad(KEY_A)) send_key(KEY_A, false), g_a_held = true;
+            return;
+        case Ev::LUp: g_fg_mouse &= ~1u; break;
+        default: break;
+        }
+    else g_fg_mouse = 0;
     if (drone_flying()) switch (e.type) {
         case Ev::LDown: g_drone_pressed |= kDroneLookAtCar; return;
         case Ev::RDown: g_drone_pressed |= kDroneExit; return;
@@ -5089,8 +5180,10 @@ constexpr uintptr_t RVA_GET_ANALOG = 0x106F040;
 int kDecalX = 111, kDecalY = 112;
 std::atomic<bool> g_decal_keys{false};
 
-// The stick keys hold the left stick only in Fast & Furious, and not where W A S D are the page's own.
-bool sticks_off() { return !g_ff || g_decal_keys.load() || g_photo_keys.load(); }
+// The stick keys hold the left stick in the menus (Fast & Furious's garage, FH2's car meet and Furious Garage's row
+// change car by it; the d-pad is the radio there), but not where W A S D are the page's own (Furious Garage's
+// Forzavista walks with them).
+bool sticks_off() { return g_decal_keys.load() || g_photo_keys.load() || (fg_wants() & 0x2u); }
 
 // The garage's camera (UICameraTweakBehavior) turns by the right stick, menu controls 113 (right
 // +) and 114 (up +). A left drag on empty space in a menu turns it: this frame's stick values,
@@ -5460,6 +5553,8 @@ void keyboard_frame() {
         if (!el_key && (el & kElDrive) && !a.menu)
             for (int vk : g_action_keys[i])
                 for (int t : el_taken) el_key = el_key || (vk && vk == t);
+        // Furious Garage's buttons (see "Furious Garage"): their keys are its own, not the game's, while it takes them
+        if (!el_key && a.menu && (a.pad & 0xFFFFu) && (fg_takes() & static_cast<uint32_t>(a.pad & 0xFFFFu))) el_key = true;
         if (el_key) {
             armed[i] = false, until[i] = 0;
             g_held[i] = false;
@@ -5709,6 +5804,57 @@ void hook_eventlab() {
     }
     g_el->set_input(eventlab_input);
     logf("EventLab is here: the keys and the mouse work its screens");
+}
+
+// ---- Furious Garage -----------------------------------------------------------------------------
+// Furious Garage (fh2-mods\FuriousGarage.dll) reads the pad itself, with XInput, in Forzavista (walking round a car,
+// its driver's seat) and for the view page's gas. Its interface (src/furiousgarage_input.h) asks us once a game frame
+// and says what it would use now (FURIOUSGARAGE_WANTS_*):
+// - look: the mouse looks round, held in the middle of the window as for the drone;
+// - walk: the Drone keys (W A S D) walk round the car, as its left stick;
+// - gas: the menu's right trigger key, or the Gas key, revs the engine;
+// - buttons: the menu keys' buttons (Enter A, X, Y, Page Up / Down LB / RB, the arrows' d-pad left / right: the radio).
+// And `takes` gives the buttons that are its own now: their keys aren't the game's meanwhile (A while Forzavista's A
+// opens the part looked at: the game's A would take the camera into the driver's seat; the d-pad left / right while
+// they're the radio: the game's would change car too).
+
+// Furious Garage's game thread, once a frame while its garage is up.
+void furiousgarage_input(FuriousGarageInput* in) {
+    if (!in || in->size < sizeof(FuriousGarageInput) || !g_keyboard) return;
+    const uint32_t w = fg_wants();
+    auto held = [](const char* name) {
+        const int i = action_index(name);
+        return i >= 0 && g_el_now[i].load() ? 1.f : 0.f;
+    };
+    if (w & FURIOUSGARAGE_WANTS_BUTTONS) {
+        static const struct { const char* action; uint32_t bit; } kButtons[] = {
+            {"Accept", 0x1000}, {"ButtonX", 0x4000}, {"ButtonY", 0x8000}, {"PreviousTab", 0x100}, {"NextTab", 0x200},
+            {"Left", 0x4}, {"Right", 0x8},   // (the radio there: the game doesn't get them while Furious Garage takes them)
+        };
+        for (const auto& k : kButtons)
+            if (held(k.action)) in->buttons |= k.bit;
+        if (g_fg_mouse.load() & 1u) in->buttons |= 0x1000;   // the left click: A (see on_event)
+    }
+    if (w & FURIOUSGARAGE_WANTS_GAS) in->rt = std::max(held("ButtonRT"), held("Gas"));
+    if (w & FURIOUSGARAGE_WANTS_WALK) {
+        in->lx = held("DroneRight") - held("DroneLeft");
+        in->ly = held("DroneForward") - held("DroneBack");
+    }
+    const float per = kLookPerPixel * g_cfg.look_percent.load() / 50.f;
+    const float x = take(g_fg_look_x), y = take(g_fg_look_y);
+    if (w & FURIOUSGARAGE_WANTS_LOOK) in->yaw = x * per, in->pitch = -y * per;   // the mouse up looks up
+}
+
+// Once every mod has started: Furious Garage's interface, if it's there.
+void hook_furiousgarage() {
+    g_fg = static_cast<const FuriousGarageInputApi*>(g_api->get_interface(FURIOUSGARAGE_INPUT_INTERFACE, 1));
+    if (!g_fg) return;
+    if (g_fg->size < sizeof(FuriousGarageInputApi)) {
+        g_fg = nullptr;
+        return;
+    }
+    g_fg->set_input(furiousgarage_input);
+    logf("Furious Garage is here: the keys and the mouse work Forzavista");
 }
 
 // ---- FnFNitro ----------------------------------------------------------------------------------
@@ -6640,6 +6786,7 @@ DWORD WINAPI start(LPVOID) {
         if ((g_anna = static_cast<const FH2AnnaApi*>(g_api->get_interface("FH2ANNA", 1)))) logf("FH2 ANNA is here: the ANNA keys work it");
         hook_drone();
         hook_eventlab();
+        hook_furiousgarage();
     }
     g_arrow = LoadCursorW(nullptr, IDC_ARROW);
     if (HANDLE t = CreateThread(nullptr, 0, window_thread, nullptr, 0, nullptr)) CloseHandle(t);

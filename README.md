@@ -37,6 +37,8 @@ On screens with nothing to point at (the title screen, videos, the wheelspin), a
 
 **[EventLab](https://github.com/qiangqiang101/FH2-EventLab)'s own screens** (the Blueprint Builder, the route creator, the event page and their menus) take the keys and the mouse too: the menu keys are their buttons (**Enter** select, **Esc** back, the arrows, **X** / **Y**, **Tab** View, **M** Menu, **Page Up** / **Page Down**, **Z** / **C** the triggers, **F** / **V** the stick clicks), right click is B, and their menus take the mouse as the game's do: the row or tile under the cursor is chosen, a click takes it, and a click on a tab goes to it (the left click is A only where nothing's pointed at, the Blueprint Builder's free camera). In the Blueprint Builder, **W A S D** fly (the Drone keys), **Q / E** go down and up, the mouse looks around and the wheel turns what you're holding (or steps through the library). In the route creator the car drives on the driving keys, and **X**, **Y**, **Tab** and **M** (or **Esc**) are the route creator's: Esc opens ROUTE OPTIONS, not the pause menu. While you type a name into EventLab's text box no key does anything else. It needs an EventLab with keyboard and mouse support (its `EventLab.Input` interface); with an older one its screens stay the controller's.
 
+**[Furious Garage](https://github.com/qiangqiang101/FH2-FuriousGarage)'s Forzavista** (walking round a car and its driver's seat) takes the keys and the mouse too: **W A S D** walk round the car (the Drone keys), the mouse looks round, **Enter** or a left click opens the part you look at (or gets in at the driver's seat), and in the seat **Enter** (or a left click) starts the engine, **X** the headlights, **Y** the wipers, **Page Down** the hazard lights and **W** (or **C**) revs the engine. **Esc** gets out, as B does. Its help bar shows the mouse for the right stick (Look, Advance Camera) and WASD for walking. It needs a Furious Garage with keyboard and mouse support (its `FuriousGarage.Input` interface).
+
 The cursor hides by itself a few seconds after you stop moving the mouse, and comes back when you move it.
 
 **Keyboard**
@@ -67,10 +69,10 @@ The cursor hides by itself a few seconds after you stop moving the mouse, and co
 | Page Up / Page Down | | Previous / next tab (LB / RB) |
 | X / Y | | X / Y (what the help bar offers on them: "Return to garage", "Stamp", …) |
 | Tab | | View ("Setup manager", "Jump to manufacturer", "Hide UI", "Save") |
-| Z / C | | LT / RT ("Select / Unselect Layer"; C held revs the engine in Fast & Furious's garage) |
+| Z / C | | LT / RT ("Select / Unselect Layer", the car meet's "Show / Hide player list"; C held revs the engine in Fast & Furious's garage) |
 | F / V | | Left / right stick click ("Advanced camera") |
 | M | | Menu button (EventLab's "Sort" and Blueprint Builder Library) |
-| A / D | | Left stick left / right, in Fast & Furious (its garage's "Change Car") |
+| A / D | | Left stick left / right in the menus: "Change Car" in Fast & Furious's garage, FH2's car meet and Furious Garage's row |
 
 While you play with the keyboard, the help bar and the HUD's prompts show the keys instead of the controller's buttons: "Enter Select", "Esc Back", "PgUp" / "PgDn" for the tabs. Press a button on the controller and its buttons come back; press a key and the keys do. The pictures show the keys you've set, so they follow your changes. A button with no key (moving the sticks, or one you set to None) keeps the controller's picture.
 
